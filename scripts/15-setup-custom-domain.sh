@@ -75,6 +75,8 @@ ensure_cloudflare_credentials() {
 
 request_certificate() {
   local certbot_args
+  ensure_egress_family_preference
+  info "正在向 Let's Encrypt 申请 TLS 证书：$CUSTOM_DOMAIN（等待 DNS 生效 ${CLOUDFLARE_DNS_PROPAGATION_SECONDS}s）"
   certbot_args=(
     certonly
     --non-interactive
@@ -90,7 +92,11 @@ request_certificate() {
   if [[ "$LE_STAGING" == "true" ]]; then
     certbot_args+=(--staging)
   fi
-  run "$CERTBOT_BIN" "${certbot_args[@]}"
+  if [[ "${RRB_PREFER_IPV4_EGRESS:-false}" == "true" || ( -z "${SERVER_IP_IPV6:-}" && -n "${SERVER_IP_IPV4:-}" ) ]]; then
+    run python3 "$SCRIPT_DIR/run_prefer_ipv4.py" "$CERTBOT_BIN" "${certbot_args[@]}"
+  else
+    run "$CERTBOT_BIN" "${certbot_args[@]}"
+  fi
 }
 
 write_fallback_site() {

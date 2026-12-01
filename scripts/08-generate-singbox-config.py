@@ -180,7 +180,7 @@ def defaults(env: Dict[str, str]) -> Dict[str, str]:
         "CLOUDFLARE_DNS_OVERWRITE_EXISTING": "true",
         "CLOUDFLARE_REQUIRE_ACTIVE_ZONE": "true",
         "CLOUDFLARE_DNS_TTL": "1",
-        "CLOUDFLARE_DNS_PROPAGATION_SECONDS": "60",
+        "CLOUDFLARE_DNS_PROPAGATION_SECONDS": "20",
         "NGINX_FALLBACK_HOST": "127.0.0.1",
         "NGINX_FALLBACK_PORT": "8443",
         "NGINX_FALLBACK_ROOT": "/var/www/reality-fallback" if Path("/var/www/reality-fallback").is_dir() and not Path("/var/www/surelay-fallback").exists() else "/var/www/surelay-fallback",

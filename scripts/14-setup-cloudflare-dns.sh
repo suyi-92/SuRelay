@@ -17,6 +17,8 @@ if [[ "$CLOUDFLARE_ENSURE_DNS_RECORDS" != "true" ]]; then
 fi
 
 pkg_install ca-certificates python3
+ensure_egress_family_preference
+info "正在通过 Cloudflare API 配置域名解析：$CUSTOM_DOMAIN"
 
 args=(
   python3 "$SCRIPT_DIR/14-setup-cloudflare-dns.py"

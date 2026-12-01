@@ -123,10 +123,26 @@ user_home() {
   die "用户不存在，无法获取 home：$user"
 }
 
+ensure_egress_family_preference() {
+  [[ -z "${RRB_PREFER_IPV4_EGRESS:-}" ]] || return 0
+  if is_dry_run || [[ -n "${TEST_ROOT:-}" ]] || ! command -v python3 >/dev/null 2>&1 || [[ ! -f "$SCRIPT_DIR/run_prefer_ipv4.py" ]]; then
+    export RRB_PREFER_IPV4_EGRESS=false
+    return 0
+  fi
+  if [[ "$(python3 "$SCRIPT_DIR/run_prefer_ipv4.py" --probe 2>/dev/null || true)" == "prefer-ipv4" ]]; then
+    export RRB_PREFER_IPV4_EGRESS=true
+    info "检测到本机存在 IPv6 地址但 IPv6 公网出站不通，后续网络请求将优先使用 IPv4。"
+  else
+    export RRB_PREFER_IPV4_EGRESS=false
+  fi
+}
+
 apt_get() (
   # Isolate cleanup from callers' rollback traps. Retry only lock contention;
   # failed downloads, package errors and dpkg failures must remain visible.
   local lock_timeout="${RRB_APT_LOCK_TIMEOUT:-300}" deadline delay attempt_log waiting=false
+  local -a apt_ipv4_opts=()
+  [[ "${RRB_PREFER_IPV4_EGRESS:-false}" != "true" ]] || apt_ipv4_opts=(-o Acquire::ForceIPv4=true)
   [[ "$lock_timeout" =~ ^[0-9]{1,5}$ ]] || die "RRB_APT_LOCK_TIMEOUT 必须是 0–99999 秒。"
   deadline=$((SECONDS + 10#$lock_timeout))
   attempt_log="$(mktemp)" || die "无法创建 APT 临时日志。"
@@ -137,7 +153,7 @@ apt_get() (
     # DEBIAN_FRONTEND only controls debconf, not dpkg's conffile questions.
     # Keep existing configuration and never consume installer/SSH terminal input.
     # Stream to the persistent log as well, so a running APT command is observable.
-    if LC_ALL=C DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l NEEDRESTART_SUSPEND=1 apt-get -o DPkg::Lock::Timeout=0 \
+    if LC_ALL=C DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l NEEDRESTART_SUSPEND=1 apt-get "${apt_ipv4_opts[@]}" -o DPkg::Lock::Timeout=0 \
       -o Dpkg::Options::=--force-confold "$@" </dev/null 2>&1 \
       | tee "$attempt_log" >>"$LOG_FILE"; then
       return 0
@@ -169,6 +185,7 @@ apt_install() {
   if is_dry_run; then
     log "DRY-RUN: apt-get update && apt-get install -y $*"
   else
+    ensure_egress_family_preference
     info "安装/确认依赖：$*"
     apt_get update -y || exit $?
     apt_get install -y "$@" || exit $?
@@ -273,7 +290,7 @@ load_config() {
   : "${CLOUDFLARE_DNS_OVERWRITE_EXISTING:=true}"
   : "${CLOUDFLARE_REQUIRE_ACTIVE_ZONE:=true}"
   : "${CLOUDFLARE_DNS_TTL:=1}"
-  : "${CLOUDFLARE_DNS_PROPAGATION_SECONDS:=60}"
+  : "${CLOUDFLARE_DNS_PROPAGATION_SECONDS:=20}"
   : "${NGINX_FALLBACK_HOST:=127.0.0.1}"
   : "${NGINX_FALLBACK_PORT:=8443}"
   if [[ -z "${NGINX_FALLBACK_ROOT:-}" && -d /var/www/reality-fallback && ! -e /var/www/surelay-fallback ]]; then

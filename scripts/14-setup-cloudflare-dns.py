@@ -3,18 +3,73 @@
 from __future__ import annotations
 
 import argparse
+import http.client
 import importlib.util
 import json
+import os
 import re
+import socket
+import ssl
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
-from urllib.request import Request, urlopen
+from urllib.request import HTTPSHandler, Request, build_opener
 
 
 API_BASE = "https://api.cloudflare.com/client/v4"
+_WORKING_FAMILY: Optional[int] = None
+
+
+class _FastEyeballsHTTPSConnection(http.client.HTTPSConnection):
+    connect_timeout = 3.5
+
+    def connect(self) -> None:
+        global _WORKING_FAMILY
+        prefer_ipv4 = os.environ.get("RRB_PREFER_IPV4_EGRESS", "").lower() == "true"
+        infos = socket.getaddrinfo(self.host, self.port, 0, socket.SOCK_STREAM)
+        def _priority(item):
+            af = item[0]
+            if _WORKING_FAMILY is not None and af == _WORKING_FAMILY:
+                return 0
+            if prefer_ipv4 and af == socket.AF_INET:
+                return 1
+            return 2
+        infos.sort(key=_priority)
+        last_error: Optional[OSError] = None
+        raw_sock: Optional[socket.socket] = None
+        chosen_af: Optional[int] = None
+        for af, socktype, proto, _, sa in infos:
+            candidate = socket.socket(af, socktype, proto)
+            try:
+                per_addr_timeout = self.connect_timeout
+                if isinstance(self.timeout, (int, float)) and self.timeout > 0:
+                    per_addr_timeout = min(float(self.timeout), self.connect_timeout)
+                candidate.settimeout(per_addr_timeout)
+                if self.source_address:
+                    candidate.bind(self.source_address)
+                candidate.connect(sa)
+                candidate.settimeout(self.timeout)
+                raw_sock = candidate
+                chosen_af = af
+                break
+            except OSError as exc:
+                last_error = exc
+                candidate.close()
+        if raw_sock is None:
+            raise last_error or OSError(f"无法连接 {self.host}:{self.port}")
+        _WORKING_FAMILY = chosen_af
+        server_hostname = self._tunnel_host if self._tunnel_host else self.host
+        self.sock = self._context.wrap_socket(raw_sock, server_hostname=server_hostname)
+
+
+class _FastEyeballsHTTPSHandler(HTTPSHandler):
+    def https_open(self, req):
+        return self.do_open(_FastEyeballsHTTPSConnection, req, context=self._context)
+
+
+_CF_OPENER = build_opener(_FastEyeballsHTTPSHandler(context=ssl.create_default_context()))
 
 
 class CloudflareError(SystemExit):
@@ -53,7 +108,7 @@ def cf_request(token: str, method: str, path: str, *, query: Optional[Dict[str, 
     }
     request = Request(url, data=body, headers=headers, method=method)
     try:
-        with urlopen(request, timeout=30) as response:
+        with _CF_OPENER.open(request, timeout=25) as response:
             payload = json.loads(response.read().decode("utf-8"))
     except HTTPError as exc:
         try:
@@ -181,6 +236,9 @@ def main() -> int:
     if args.dry_run:
         dry_run_summary(env)
         return 0
+
+    if not env.get("SERVER_IP_IPV6", "").strip() and env.get("SERVER_IP_IPV4", "").strip():
+        os.environ.setdefault("RRB_PREFER_IPV4_EGRESS", "true")
 
     token = read_cloudflare_token(env)
     zone = find_zone(token, env["CLOUDFLARE_ZONE_NAME"])

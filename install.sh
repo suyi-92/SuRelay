@@ -293,15 +293,28 @@ run_logged() {
     return $?
   fi
   local interval="${RRB_KEEPALIVE_INTERVAL:-20}" heartbeat_pid="" status=0
+  local phase_log="${RRB_LOG_FILE:-/var/log/surelay.log}" phase_log_offset=0
+  if [[ -f "$phase_log" && -r "$phase_log" ]]; then
+    phase_log_offset="$(wc -c <"$phase_log" 2>/dev/null || printf '0')"
+  fi
   if [[ "$interval" =~ ^[0-9]+$ ]] && (( interval > 0 )) && [[ -n "${SSH_CONNECTION:-}" || -t 2 ]]; then
     (
       if [[ -n "${MAINTENANCE_LOCK_FD:-}" ]]; then
         eval "exec ${MAINTENANCE_LOCK_FD}>&-" 2>/dev/null || true
       fi
-      local elapsed=0
+      local elapsed=0 latest_info=""
       while sleep "$interval" </dev/null >/dev/null 2>&1; do
         elapsed=$((elapsed + interval))
-        printf '%b\n' "${DIM}  … 仍在执行当前步骤（已耗时 ${elapsed}s），请保留当前 SSH 窗口${RESET}" >&2
+        latest_info=""
+        if [[ -f "$phase_log" && -r "$phase_log" ]]; then
+          latest_info="$(tail -c "+$((phase_log_offset + 1))" "$phase_log" 2>/dev/null \
+            | awk -F'INFO: ' '/INFO: / {msg = $2} END {gsub(/[\r\n]+/, "", msg); print msg}')"
+        fi
+        if [[ -n "$latest_info" ]]; then
+          printf '%b\n' "${DIM}  … 仍在执行当前步骤（已耗时 ${elapsed}s）：${latest_info}${RESET}" >&2
+        else
+          printf '%b\n' "${DIM}  … 仍在执行当前步骤（已耗时 ${elapsed}s），请保留当前 SSH 窗口${RESET}" >&2
+        fi
       done
     ) &
     heartbeat_pid=$!
@@ -578,8 +591,51 @@ print(address.compressed)
 PY
 }
 
+detect_broken_ipv6_egress() {
+  [[ -z "${RRB_PREFER_IPV4_EGRESS:-}" && -z "${TEST_ROOT:-}" && "${RRB_DRY_RUN:-false}" != "true" ]] || return 0
+  command -v ip >/dev/null 2>&1 || return 0
+  [[ -n "$(ip -6 -o addr show scope global 2>/dev/null || true)" ]] || {
+    export RRB_PREFER_IPV4_EGRESS=false
+    return 0
+  }
+  if command -v python3 >/dev/null 2>&1; then
+    local verdict
+    verdict="$(python3 - <<'PY' 2>/dev/null || true
+import socket
+def ok(addr, af):
+    s = socket.socket(af, socket.SOCK_STREAM)
+    s.settimeout(1.5)
+    try:
+        s.connect(addr)
+        return True
+    except OSError:
+        return False
+    finally:
+        s.close()
+v6 = ok(("2606:4700:4700::1111", 443), socket.AF_INET6) or ok(("2001:4860:4860::8888", 443), socket.AF_INET6)
+print("native" if v6 else ("prefer-ipv4" if (ok(("1.1.1.1", 443), socket.AF_INET) or ok(("8.8.8.8", 443), socket.AF_INET)) else "native"))
+PY
+)"
+    if [[ "$verdict" == "prefer-ipv4" ]]; then
+      export RRB_PREFER_IPV4_EGRESS=true
+      detail "检测到本机 IPv6 公网出站不可达，安装过程优先使用 IPv4。"
+      return 0
+    fi
+  elif command -v curl >/dev/null 2>&1; then
+    if ! curl -6fsS --max-time 2 -o /dev/null https://1.1.1.1 2>/dev/null \
+      && ! curl -6fsS --max-time 2 -o /dev/null https://api64.ipify.org 2>/dev/null \
+      && curl -4fsS --max-time 2 -o /dev/null https://api.ipify.org 2>/dev/null; then
+      export RRB_PREFER_IPV4_EGRESS=true
+      detail "检测到本机 IPv6 公网出站不可达，安装过程优先使用 IPv4。"
+      return 0
+    fi
+  fi
+  export RRB_PREFER_IPV4_EGRESS=false
+}
+
 ensure_entry_dependencies() {
   local ID="" dependency missing=false
+  detect_broken_ipv6_egress
   for dependency in git curl python3; do
     command -v "$dependency" >/dev/null 2>&1 || missing=true
   done
@@ -589,15 +645,17 @@ ensure_entry_dependencies() {
   source "${RRB_OS_RELEASE_FILE:-/etc/os-release}"
   info "安装 git/curl/python3 基础依赖。"
   local package_log="/tmp/surelay-install-packages.log"
+  local -a apt_ipv4_opts=()
+  [[ "${RRB_PREFER_IPV4_EGRESS:-false}" != "true" ]] || apt_ipv4_opts=(-o Acquire::ForceIPv4=true)
   case "$ID" in
     alpine)
       apk add --no-cache --wait 60 bash git curl ca-certificates python3 >"$package_log" 2>&1 </dev/null \
         || { tail -n 40 "$package_log" >&2; die "APK 基础依赖安装失败；请检查 main/community 软件源。"; }
       ;;
     ubuntu|debian)
-      LC_ALL=C DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l NEEDRESTART_SUSPEND=1 apt-get update -y >"$package_log" 2>&1 </dev/null \
+      LC_ALL=C DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l NEEDRESTART_SUSPEND=1 apt-get "${apt_ipv4_opts[@]}" update -y >"$package_log" 2>&1 </dev/null \
         || { tail -n 40 "$package_log" >&2; die "apt-get update 失败。"; }
-      LC_ALL=C DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l NEEDRESTART_SUSPEND=1 apt-get -o Dpkg::Options::=--force-confold install -y git curl ca-certificates python3 >>"$package_log" 2>&1 </dev/null \
+      LC_ALL=C DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l NEEDRESTART_SUSPEND=1 apt-get "${apt_ipv4_opts[@]}" -o Dpkg::Options::=--force-confold install -y git curl ca-certificates python3 >>"$package_log" 2>&1 </dev/null \
         || { tail -n 60 "$package_log" >&2; die "安装基础依赖失败。"; }
       ;;
     *) die "安装入口不支持当前系统：$ID" ;;
@@ -612,17 +670,20 @@ ensure_project() {
     return 0
   fi
 
+  detect_broken_ipv6_egress
+  local -a git_net_opts=()
+  [[ "${RRB_PREFER_IPV4_EGRESS:-false}" != "true" ]] || git_net_opts=(--ipv4)
   info "当前是一键远程执行模式，将项目安装到：$INSTALL_DIR"
   if [[ -d "$INSTALL_DIR/.git" ]]; then
     info "检测到已有项目目录，拉取最新代码。"
     [[ -z "$(git -C "$INSTALL_DIR" status --porcelain)" ]] || die "项目有未提交修改；保留现场，停止更新。"
     [[ "$(git -C "$INSTALL_DIR" branch --show-current)" == "$DEFAULT_BRANCH" ]] || die "当前分支不是 $DEFAULT_BRANCH，停止自动更新。"
-    run_logged git -C "$INSTALL_DIR" fetch --all --prune
+    run_logged git -C "$INSTALL_DIR" fetch "${git_net_opts[@]}" --all --prune
     [[ -z "$(git -C "$INSTALL_DIR" rev-list "origin/$DEFAULT_BRANCH..HEAD")" ]] || die "存在本地独有提交，停止更新。"
     run_logged git -C "$INSTALL_DIR" merge --ff-only "origin/$DEFAULT_BRANCH"
   else
     mkdir -p "$(dirname "$INSTALL_DIR")"
-    run_logged git clone --branch "$DEFAULT_BRANCH" "$REPO_URL" "$INSTALL_DIR"
+    run_logged git clone "${git_net_opts[@]}" --branch "$DEFAULT_BRANCH" "$REPO_URL" "$INSTALL_DIR"
   fi
   printf '%s\n' "$INSTALL_DIR"
 }
@@ -691,7 +752,7 @@ CLOUDFLARE_ENSURE_DNS_RECORDS="true"
 CLOUDFLARE_DNS_OVERWRITE_EXISTING="true"
 CLOUDFLARE_REQUIRE_ACTIVE_ZONE="true"
 CLOUDFLARE_DNS_TTL="1"
-CLOUDFLARE_DNS_PROPAGATION_SECONDS="60"
+CLOUDFLARE_DNS_PROPAGATION_SECONDS="20"
 NGINX_FALLBACK_HOST="127.0.0.1"
 NGINX_FALLBACK_PORT=$(shell_quote "$nginx_fallback_port")
 NGINX_FALLBACK_ROOT="/var/www/surelay-fallback"

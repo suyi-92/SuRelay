@@ -69,7 +69,10 @@ install_by_apt() {
     return 0
   fi
   install -d -m 0755 /etc/apt/keyrings
-  curl -fsSL https://sing-box.app/gpg.key -o /etc/apt/keyrings/sagernet.asc
+  ensure_egress_family_preference
+  local -a curl_opts=(-fsSL --connect-timeout 10 --max-time 60)
+  [[ "${RRB_PREFER_IPV4_EGRESS:-false}" != "true" ]] || curl_opts+=(-4)
+  curl "${curl_opts[@]}" https://sing-box.app/gpg.key -o /etc/apt/keyrings/sagernet.asc
   chmod a+r /etc/apt/keyrings/sagernet.asc
   cat >/etc/apt/sources.list.d/sagernet.sources <<'APT'
 Types: deb

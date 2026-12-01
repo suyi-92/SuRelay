@@ -104,10 +104,13 @@ cleanup_install_session_firewall
 
     def test_run_logged_emits_keepalive_heartbeat_during_silent_commands(self):
         functions = (ROOT / "install.sh").read_text(encoding="utf-8").rsplit('\nmain "$@"', 1)[0]
-        body = """
+        surelay_log = self.root / "surelay.log"
+        surelay_log.write_text("[old] INFO: 历史步骤\n", encoding="utf-8")
+        body = f"""
 RRB_KEEPALIVE_INTERVAL=1
+export RRB_LOG_FILE={str(surelay_log)!r}
 SSH_CONNECTION="203.0.113.9 54321 75.31.25.9 22"
-run_logged sleep 1.4
+run_logged bash -c 'echo "[now] INFO: 正在申请 TLS 证书" >> "$RRB_LOG_FILE"; sleep 1.4'
 """
         result = subprocess.run(
             ["bash", "--noprofile", "--norc", "-c", functions + "\n" + body],
@@ -116,6 +119,92 @@ run_logged sleep 1.4
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("仍在执行当前步骤", result.stderr)
+        self.assertIn("正在申请 TLS 证书", result.stderr)
+
+    def test_cloudflare_fast_eyeballs_falls_back_from_blackholed_ipv6_to_ipv4(self):
+        probe_script = f"""
+import importlib.util, socket
+spec = importlib.util.spec_from_file_location("cf_dns", {str(ROOT / "scripts/14-setup-cloudflare-dns.py")!r})
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+attempts = []
+
+class FakeSocket:
+    def __init__(self, af, socktype, proto):
+        self.af = af
+        self.timeout = None
+    def settimeout(self, value):
+        self.timeout = value
+    def connect(self, sa):
+        attempts.append((self.af, sa[0], self.timeout))
+        if self.af == socket.AF_INET6:
+            raise TimeoutError("IPv6 SYN blackhole")
+    def close(self):
+        pass
+
+class DummyContext:
+    def wrap_socket(self, sock, server_hostname=None):
+        return sock
+
+mod.socket.getaddrinfo = lambda host, port, family=0, type=0, proto=0, flags=0: [
+    (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("2606:4700::1", 443, 0, 0)),
+    (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("104.16.132.229", 443)),
+]
+mod.socket.socket = FakeSocket
+mod._WORKING_FAMILY = None
+conn = mod._FastEyeballsHTTPSConnection("api.cloudflare.com", 443, timeout=30.0, context=DummyContext())
+conn.connect()
+assert conn.sock.af == socket.AF_INET
+assert mod._WORKING_FAMILY == socket.AF_INET
+assert attempts[0][0] == socket.AF_INET6 and attempts[0][2] == conn.connect_timeout
+assert attempts[1][0] == socket.AF_INET
+print("CF_FALLBACK_OK")
+"""
+        res = subprocess.run(["python3", "-c", probe_script], capture_output=True, text=True, timeout=10)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("CF_FALLBACK_OK", res.stdout)
+
+    def test_run_prefer_ipv4_orders_ipv4_before_ipv6_and_executes_target_script(self):
+        target = self.root / "mock-certbot.py"
+        target.write_text(
+            f"#!{shutil.which('python3')}\n"
+            "import json, socket, sys\n"
+            "orig = socket.getaddrinfo\n"
+            "# Verify patched getaddrinfo puts AF_INET ahead of AF_INET6 when both exist.\n"
+            "import run_prefer_ipv4\n"
+            "print(json.dumps({'argv': sys.argv[1:]}))\n",
+            encoding="utf-8",
+        )
+        target.chmod(0o755)
+        probe_script = f"""
+import socket, sys
+sys.path.insert(0, {str(ROOT / 'scripts')!r})
+import run_prefer_ipv4
+
+def fake_gai(host, port, family=0, type=0, proto=0, flags=0):
+    return [
+        (socket.AF_INET6, socket.SOCK_STREAM, 6, '', ('2606:4700::1', 443, 0, 0)),
+        (socket.AF_INET, socket.SOCK_STREAM, 6, '', ('104.16.132.229', 443)),
+    ]
+
+socket.getaddrinfo = fake_gai
+run_prefer_ipv4.install_ipv4_first_socket_patches(connect_timeout=0.2)
+ordered = [item[0] for item in socket.getaddrinfo('api.cloudflare.com', 443)]
+assert ordered == [socket.AF_INET, socket.AF_INET6], ordered
+print('ORDER_OK')
+"""
+        order_res = subprocess.run(["python3", "-c", probe_script], capture_output=True, text=True, timeout=10)
+        self.assertEqual(order_res.returncode, 0, order_res.stderr)
+        self.assertIn("ORDER_OK", order_res.stdout)
+
+        exec_res = subprocess.run(
+            ["python3", str(ROOT / "scripts/run_prefer_ipv4.py"), str(target), "certonly", "--non-interactive"],
+            capture_output=True, text=True, timeout=10,
+            env={**os.environ, "PYTHONPATH": str(ROOT / "scripts")},
+        )
+        self.assertEqual(exec_res.returncode, 0, exec_res.stderr)
+        self.assertIn('"argv": ["certonly", "--non-interactive"]', exec_res.stdout)
 
 
 if __name__ == "__main__":

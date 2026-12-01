@@ -170,6 +170,27 @@ class StagedSshPortTest(unittest.TestCase):
         self.assertNotIn("AuthenticationMethods any", updated)
         self.assertIn("Port 52322", updated)
 
+    def test_install_flow_keeps_scoped_ufw_rule_for_active_old_port_session(self):
+        ufw_status = (
+            "[ 1] 22/tcp                     ALLOW IN    Anywhere                   # surelay SSH current port\n"
+            "[ 2] 52322/tcp                  ALLOW IN    Anywhere                   # surelay SSH current port\n"
+            "[ 3] 22/tcp                     ALLOW IN    203.0.113.9                # surelay SSH install session\n"
+        )
+        self.run.return_value = ufw_status
+        with patch.dict("os.environ", {
+            "RRB_INSTALL_FLOW": "true",
+            "SSH_CONNECTION": "203.0.113.9 54321 192.0.2.1 22",
+        }):
+            security.Security._cleanup_owned_ssh_rules(self.sec, ["22"], "52322")
+        commands = [call.args[0] for call in self.run.call_args_list]
+        self.assertIn(
+            ["ufw", "allow", "proto", "tcp", "from", "203.0.113.9", "to", "any",
+             "port", "22", "comment", "surelay SSH install session"],
+            commands,
+        )
+        self.assertIn(["ufw", "--force", "delete", "1"], commands)
+        self.assertNotIn(["ufw", "--force", "delete", "3"], commands)
+
 
 if __name__ == "__main__":
     unittest.main()

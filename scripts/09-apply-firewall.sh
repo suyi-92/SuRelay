@@ -56,12 +56,27 @@ fi
 
 bash "$SCRIPT_DIR/06-install-ufw.sh"
 
+ensure_active_ssh_conntrack_liberal() {
+  [[ -n "${SSH_CONNECTION:-}" ]] || return 0
+  is_dry_run && return 0
+  # Pre-existing SSH sessions established before nf_conntrack loaded had their
+  # SYN window-scale option missed; without liberal tracking, ufw-before-input
+  # drops scaled mid-stream packets as --ctstate INVALID.
+  if [[ -w /proc/sys/net/netfilter/nf_conntrack_tcp_be_liberal ]]; then
+    printf '1\n' >/proc/sys/net/netfilter/nf_conntrack_tcp_be_liberal 2>/dev/null || true
+  elif command -v sysctl >/dev/null 2>&1; then
+    sysctl -q -w net.netfilter.nf_conntrack_tcp_be_liberal=1 >/dev/null 2>&1 || true
+  fi
+}
+
 if [[ "$SURELAY_SECURITY_ONLY" == "true" ]]; then
   info "安全防护模式：只确保 SSH 端口 $SSH_PORT/tcp，保留现有其他 UFW 规则。"
   if is_dry_run; then
     log "DRY-RUN: ufw --force enable && ufw status verbose"
   else
+    ensure_active_ssh_conntrack_liberal
     ufw --force enable >>"$LOG_FILE" 2>&1
+    ensure_active_ssh_conntrack_liberal
     if [[ "$RRB_VERBOSE" == "true" ]]; then
       ufw status verbose 2>&1 | tee -a "$LOG_FILE"
     else
@@ -110,21 +125,25 @@ cleanup_rrb_ufw_rules() {
   fi
 
   python3 - "$desired_file" "$status_file" >"$stale_file" <<'PY'
+import os
 import re
 import sys
 from pathlib import Path
 
 desired = {line.strip() for line in Path(sys.argv[1]).read_text(encoding="utf-8").splitlines() if line.strip()}
+preserve_install_session = os.environ.get("RRB_INSTALL_FLOW") == "true"
 stale = []
 for line in Path(sys.argv[2]).read_text(encoding="utf-8", errors="replace").splitlines():
     if "surelay" not in line and "reality-relay-bootstrap" not in line:
         continue
+    if preserve_install_session and "surelay SSH install session" in line:
+        continue
     number_match = re.search(r"^\[\s*(\d+)\]", line)
-    port_match = re.search(r"\]\s+(\d+)/(tcp|udp)", line)
+    port_match = re.search(r"\]\s+(?:Anywhere\s+|(?:\S+\s+)*?)(\d+)/(tcp|udp)", line) or re.search(r"\b(\d+)/(tcp|udp)\b", line)
     if not number_match or not port_match:
         continue
     key = f"{port_match.group(1)}/{port_match.group(2)}"
-    if key not in desired:
+    if key not in desired or "surelay SSH install session" in line:
         stale.append(int(number_match.group(1)))
 for number in sorted(set(stale), reverse=True):
     print(number)
@@ -163,7 +182,9 @@ fi
 if is_dry_run; then
   log "DRY-RUN: ufw --force enable && ufw status verbose"
 else
+  ensure_active_ssh_conntrack_liberal
   ufw --force enable >>"$LOG_FILE" 2>&1
+  ensure_active_ssh_conntrack_liberal
   if [[ "$RRB_VERBOSE" == "true" ]]; then
     ufw status verbose 2>&1 | tee -a "$LOG_FILE"
   else

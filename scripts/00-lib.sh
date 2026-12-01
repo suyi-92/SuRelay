@@ -137,7 +137,7 @@ apt_get() (
     # DEBIAN_FRONTEND only controls debconf, not dpkg's conffile questions.
     # Keep existing configuration and never consume installer/SSH terminal input.
     # Stream to the persistent log as well, so a running APT command is observable.
-    if LC_ALL=C DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=0 \
+    if LC_ALL=C DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l NEEDRESTART_SUSPEND=1 apt-get -o DPkg::Lock::Timeout=0 \
       -o Dpkg::Options::=--force-confold "$@" </dev/null 2>&1 \
       | tee "$attempt_log" >>"$LOG_FILE"; then
       return 0

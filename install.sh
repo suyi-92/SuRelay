@@ -19,6 +19,12 @@ IPV6_NODE_ADDRESS=""
 INPUT_TTY=""
 MAINTENANCE_LOCK_FILE="${RRB_MAINTENANCE_LOCK_FILE:-/run/surelay.lock}"
 MAINTENANCE_LOCK_FD=""
+INSTALL_GUARDS_INITIALIZED=false
+INSTALL_SESSION_UFW_GUARD_ACTIVE=false
+SSH_FINAL_COMPLETED=false
+TEMP_INSTALL_SWAP_FILE=""
+PROTECTED_SSHD_PID=""
+PROTECTED_SSHD_OOM_PREV=""
 export RRB_VERBOSE RUN_PHASES
 
 BOLD=$'\033[1m'
@@ -186,18 +192,132 @@ detail() {
   if [[ "$RRB_VERBOSE" == "true" ]]; then info "$*"; fi
 }
 
+protect_installer_ssh_session() {
+  [[ ${EUID:-$(id -u)} -eq 0 && "${RRB_DRY_RUN:-false}" != "true" && -d "/proc/$$" ]] || return 0
+  local pid="$$" hop comm ppid score
+  for ((hop = 0; hop < 8; hop++)); do
+    [[ -r "/proc/$pid/stat" ]] || break
+    ppid="$(awk '{print $4}' "/proc/$pid/stat" 2>/dev/null || true)"
+    [[ "$ppid" =~ ^[0-9]+$ ]] && (( ppid > 1 )) || break
+    pid="$ppid"
+    comm="$(tr -d '\r\n' <"/proc/$pid/comm" 2>/dev/null || true)"
+    if [[ "$comm" == "sshd" && -w "/proc/$pid/oom_score_adj" ]]; then
+      read -r score <"/proc/$pid/oom_score_adj" || score=""
+      if [[ "$score" =~ ^-?[0-9]+$ ]] && (( score > -500 )); then
+        if printf '%s\n' "-500" >"/proc/$pid/oom_score_adj" 2>/dev/null; then
+          PROTECTED_SSHD_PID="$pid"
+          PROTECTED_SSHD_OOM_PREV="$score"
+          detail "已降低当前安装 SSH 会话进程（PID $pid）被 OOM 终止的优先级。"
+        fi
+      fi
+      break
+    fi
+  done
+}
+
+ensure_low_memory_install_swap() {
+  [[ ${EUID:-$(id -u)} -eq 0 && "${RRB_DRY_RUN:-false}" != "true" && -r /proc/meminfo ]] || return 0
+  local mem_mib swap_mib avail_mib swap_file
+  mem_mib="$(awk '/^MemTotal:[[:space:]]+[0-9]+[[:space:]]+kB/ {printf "%d\n", ($2 + 1023) / 1024; exit}' /proc/meminfo)"
+  swap_mib="$(awk '/^SwapTotal:[[:space:]]+[0-9]+[[:space:]]+kB/ {printf "%d\n", ($2 + 1023) / 1024; exit}' /proc/meminfo)"
+  [[ "$mem_mib" =~ ^[0-9]+$ && "$swap_mib" =~ ^[0-9]+$ ]] || return 0
+  (( mem_mib > 0 && mem_mib < 900 && swap_mib < 256 )) || return 0
+  for tool in dd mkswap swapon swapoff df; do
+    command -v "$tool" >/dev/null 2>&1 || return 0
+  done
+  mkdir -p /var/tmp 2>/dev/null || return 0
+  avail_mib="$(df -Pm /var/tmp 2>/dev/null | awk 'NR == 2 {print $4}')"
+  [[ "$avail_mib" =~ ^[0-9]+$ ]] && (( avail_mib >= 1536 )) || return 0
+  swap_file="/var/tmp/surelay-install-$$.swap"
+  if (umask 077 && dd if=/dev/zero of="$swap_file" bs=1M count=512 status=none 2>/dev/null) \
+    && chmod 600 "$swap_file" 2>/dev/null \
+    && mkswap "$swap_file" >>"$INSTALL_LOG_FILE" 2>&1 \
+    && swapon "$swap_file" >>"$INSTALL_LOG_FILE" 2>&1; then
+    TEMP_INSTALL_SWAP_FILE="$swap_file"
+    detail "低内存主机（${mem_mib} MiB RAM / ${swap_mib} MiB Swap）已启用 512 MiB 临时安装 Swap，安装结束后自动回收。"
+  else
+    rm -f -- "$swap_file" 2>/dev/null || true
+  fi
+}
+
+cleanup_install_session_firewall() {
+  [[ "$INSTALL_SESSION_UFW_GUARD_ACTIVE" == true ]] || return 0
+  INSTALL_SESSION_UFW_GUARD_ACTIVE=false
+  [[ ${EUID:-$(id -u)} -eq 0 && "${RRB_DRY_RUN:-false}" != "true" ]] || return 0
+  command -v ufw >/dev/null 2>&1 || return 0
+  local status_output numbers number
+  status_output="$(ufw status numbered 2>/dev/null || true)"
+  [[ "$status_output" == *"surelay SSH install session"* ]] || return 0
+  numbers="$(printf '%s\n' "$status_output" | awk '
+    /surelay SSH install session/ && match($0, /^\[[[:space:]]*[0-9]+\]/) {
+      token = substr($0, RSTART, RLENGTH)
+      gsub(/[^0-9]/, "", token)
+      if (token != "") print token
+    }
+  ' | sort -rn)"
+  while IFS= read -r number; do
+    [[ -n "$number" ]] || continue
+    ufw --force delete "$number" >>"$INSTALL_LOG_FILE" 2>&1 || true
+  done <<<"$numbers"
+}
+
+cleanup_install_runtime_guards() {
+  if [[ "$SSH_FINAL_COMPLETED" == true ]]; then
+    cleanup_install_session_firewall
+  fi
+  if [[ -n "$TEMP_INSTALL_SWAP_FILE" ]]; then
+    swapoff "$TEMP_INSTALL_SWAP_FILE" >/dev/null 2>&1 || true
+    rm -f -- "$TEMP_INSTALL_SWAP_FILE" 2>/dev/null || true
+    TEMP_INSTALL_SWAP_FILE=""
+  fi
+  if [[ -n "$PROTECTED_SSHD_PID" && -n "$PROTECTED_SSHD_OOM_PREV" && -w "/proc/$PROTECTED_SSHD_PID/oom_score_adj" ]]; then
+    printf '%s\n' "$PROTECTED_SSHD_OOM_PREV" >"/proc/$PROTECTED_SSHD_PID/oom_score_adj" 2>/dev/null || true
+    PROTECTED_SSHD_PID=""
+    PROTECTED_SSHD_OOM_PREV=""
+  fi
+}
+
+ensure_install_runtime_guards() {
+  [[ "$INSTALL_GUARDS_INITIALIZED" != true ]] || return 0
+  INSTALL_GUARDS_INITIALIZED=true
+  [[ -z "${RRB_SKIP_RUNTIME_GUARDS:-}" ]] || return 0
+  trap cleanup_install_runtime_guards EXIT
+  protect_installer_ssh_session
+  ensure_low_memory_install_swap
+}
+
 run_logged() {
   prepare_install_log
   if [[ "$RRB_VERBOSE" == "true" ]]; then
     "$@"
-  else
-    "$@" >>"$INSTALL_LOG_FILE" 2>&1
+    return $?
   fi
+  local interval="${RRB_KEEPALIVE_INTERVAL:-20}" heartbeat_pid="" status=0
+  if [[ "$interval" =~ ^[0-9]+$ ]] && (( interval > 0 )) && [[ -n "${SSH_CONNECTION:-}" || -t 2 ]]; then
+    (
+      if [[ -n "${MAINTENANCE_LOCK_FD:-}" ]]; then
+        eval "exec ${MAINTENANCE_LOCK_FD}>&-" 2>/dev/null || true
+      fi
+      local elapsed=0
+      while sleep "$interval" </dev/null >/dev/null 2>&1; do
+        elapsed=$((elapsed + interval))
+        printf '%b\n' "${DIM}  … 仍在执行当前步骤（已耗时 ${elapsed}s），请保留当前 SSH 窗口${RESET}" >&2
+      done
+    ) &
+    heartbeat_pid=$!
+  fi
+  "$@" >>"$INSTALL_LOG_FILE" 2>&1 || status=$?
+  if [[ -n "$heartbeat_pid" ]]; then
+    kill "$heartbeat_pid" 2>/dev/null || true
+    wait "$heartbeat_pid" 2>/dev/null || true
+  fi
+  return "$status"
 }
 
 run_install_step() {
   local label="$1" status=0 log_offset
   shift
+  ensure_install_runtime_guards
   prepare_install_log
   log_offset="$(wc -c <"$INSTALL_LOG_FILE")"
   info "开始：$label"
@@ -475,9 +595,9 @@ ensure_entry_dependencies() {
         || { tail -n 40 "$package_log" >&2; die "APK 基础依赖安装失败；请检查 main/community 软件源。"; }
       ;;
     ubuntu|debian)
-      apt-get update -y >"$package_log" 2>&1 </dev/null \
+      LC_ALL=C DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l NEEDRESTART_SUSPEND=1 apt-get update -y >"$package_log" 2>&1 </dev/null \
         || { tail -n 40 "$package_log" >&2; die "apt-get update 失败。"; }
-      DEBIAN_FRONTEND=noninteractive apt-get -o Dpkg::Options::=--force-confold install -y git curl ca-certificates python3 >>"$package_log" 2>&1 </dev/null \
+      LC_ALL=C DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l NEEDRESTART_SUSPEND=1 apt-get -o Dpkg::Options::=--force-confold install -y git curl ca-certificates python3 >>"$package_log" 2>&1 </dev/null \
         || { tail -n 60 "$package_log" >&2; die "安装基础依赖失败。"; }
       ;;
     *) die "安装入口不支持当前系统：$ID" ;;
@@ -690,7 +810,11 @@ run_install_flow() {
   fi
   if read_yes_no "$ssh_confirm_prompt" "$ssh_confirm_default"; then
     section "应用配置与验证"
+    if [[ -n "$current_ssh_port" && "$current_ssh_port" != "$configured_ssh_port" ]]; then
+      INSTALL_SESSION_UFW_GUARD_ACTIVE=true
+    fi
     CONFIRM_ROOT_KEY_LOGIN=yes run_install_phase ssh-final
+    SSH_FINAL_COMPLETED=true
   else
     if [[ "${RRB_REDEPLOY:-false}" == true ]]; then
       warn "引导部署已停在新 SSH 验证；旧登录通道仍保留。解决登录后运行 sr install 继续同一部署。"
@@ -707,6 +831,7 @@ run_install_flow() {
   if [[ "$security_only_mode" == true ]]; then
     run_install_phase firewall
     run_install_phase validate
+    cleanup_install_session_firewall
     printf '\n安全防护部署完成：未安装 sing-box、订阅服务或客户端节点。\n'
     return 0
   fi
@@ -715,6 +840,7 @@ run_install_flow() {
   run_install_phase validate
   python3 "$project_dir/scripts/11-output-nodes.py" --config-env "$project_dir/config.env" \
     --generator "$project_dir/scripts/08-generate-singbox-config.py" --skip-node-files --quiet --print-summary
+  cleanup_install_session_firewall
 }
 
 run_ipv6_node_flow() {

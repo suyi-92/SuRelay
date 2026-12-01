@@ -340,10 +340,23 @@ class Security:
     def _cleanup_owned_ssh_rules(self, old_ports, new):
         if self.m.env.get("ENABLE_UFW", "true") != "true" or not shutil.which("ufw"):
             return
+        old_ports = {str(value) for value in old_ports}
+        if os.environ.get("RRB_INSTALL_FLOW") == "true":
+            connection = os.environ.get("SSH_CONNECTION", "").split()
+            if len(connection) == 4:
+                try:
+                    client_ip = str(ipaddress.ip_address(connection[0]))
+                    connected_port = port(connection[3])
+                except (ValueError, Error):
+                    client_ip, connected_port = "", ""
+                if client_ip and connected_port in old_ports and connected_port != str(new):
+                    run(["ufw", "allow", "proto", "tcp", "from", client_ip, "to", "any",
+                         "port", connected_port, "comment", "surelay SSH install session"])
         status = run(["ufw", "status", "numbered"], capture=True)
         numbers = []
-        old_ports = {str(value) for value in old_ports}
         for line in status.splitlines():
+            if "surelay SSH install session" in line:
+                continue
             match = re.match(r"\[\s*(\d+)\]\s+(\d+)/tcp", line)
             if match and match[2] in old_ports and match[2] != new and any(
                     name in line for name in ("surelay SSH", "reality-relay-bootstrap SSH")):

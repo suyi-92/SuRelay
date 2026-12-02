@@ -92,7 +92,16 @@ run_install_flow "$1"
             self.assertIn("[Y/n]", prompt)
 
     def test_ssh_confirmation_gates_final_and_summary(self):
-        for reply, confirmed in ((b"\n", True), (b"Y\n", True), (b"n\n", False), (b"\x04", False)):
+        for reply, confirmed in (
+            (b"\n", True),
+            (b"   \r\n", True),
+            (b"\x1b[200~\x1b[201~\n", True),
+            (b" y \r\n", True),
+            (b"Y\n", True),
+            (b" n \r\n", False),
+            (b"n\n", False),
+            (b"\x04", False),
+        ):
             with self.subTest(reply=reply), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)
                 (root / "config.env").write_text('SERVER_IP_IPV4="192.0.2.10"\nSSH_PORT="2222"\n')

@@ -440,6 +440,11 @@ read_yes_no() {
       warn "确认输入已中断，暂停操作。"
       return 1
     fi
+    value="${value//$'\033[200~'/}"
+    value="${value//$'\033[201~'/}"
+    value="${value%$'\r'}"
+    value="${value#"${value%%[![:space:]]*}"}"
+    value="${value%"${value##*[![:space:]]}"}"
     if [[ -z "$value" ]]; then
       [[ "$default_value" == "yes" ]]
       return

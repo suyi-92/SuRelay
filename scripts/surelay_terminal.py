@@ -192,7 +192,7 @@ class Terminal:
         if self.active:
             import termios
             try:
-                termios.tcsetattr(self.input.fileno(), termios.TCSANOW, self.original_attributes)
+                termios.tcsetattr(self.input.fileno(), termios.TCSAFLUSH, self.original_attributes)
                 self.emit(ESC + "?2004l" + ESC + "0m" + ESC + "?25h" + ESC + "?1049l")
             finally:
                 _current.reset(self.token)

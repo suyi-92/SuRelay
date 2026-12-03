@@ -218,14 +218,26 @@ class Panel:
     def security_only(self):
         return self.m.env.get("SURELAY_SECURITY_ONLY", "false") == "true"
 
+    def carpool_only(self):
+        return self.m.env.get("SURELAY_CARPOOL_ONLY", "false") == "true"
+
     def status(self):
         self.m.reload()
         if not self.m.config.exists():
             print(color("  安装：尚未配置，请运行 sr install", "warn"))
             return
+        if self.carpool_only():
+            allowlist = self.m.env.get("SSH_SOURCE_ALLOWLIST", "").strip()
+            print("  模式  " + color("仅拼车纯净底座", "title"))
+            print("  节点  " + color("已禁用（防个人代理与拼车混跑）", "ok"))
+            print("  SSH源 " + (color(allowlist, "ok") if allowlist else color("未限制（Anywhere IPv4）", "warn")))
+            print("  IPv6  已全局禁用（防双栈绕过与多源暴露）")
+            return
         if self.security_only():
             print("  模式  " + color("仅服务器安全防护", "title"))
             print("  节点  " + color("未部署（主菜单可部署节点代理）", "warn"))
+            if self.m.env.get("SSH_SOURCE_ALLOWLIST", "").strip():
+                print("  SSH源 " + self.m.env["SSH_SOURCE_ALLOWLIST"].strip())
             print("  域名  未启用")
             print("  IPv6  未启用")
             return
@@ -239,7 +251,12 @@ class Panel:
             print(color("  安装尚未完成：运行 sr install 继续安装。", "warn"))
 
     def main(self):
-        if self.security_only():
+        if self.carpool_only():
+            actions = [
+                ("VPS 安全", self.security), ("高级维护", self.advanced),
+                ("退出拼车纯净模式并部署节点", self.install_nodes), ("卸载 SuRelay", self.uninstall),
+            ]
+        elif self.security_only():
             actions = [
                 ("部署节点代理", self.install_nodes), ("VPS 安全", self.security),
                 ("高级维护", self.advanced), ("卸载 SuRelay", self.uninstall),
@@ -656,12 +673,93 @@ class Panel:
                 run(["journalctl", "-u", name, "-n", "80", "--no-pager"], check=False)
 
     def security(self):
-        menu("VPS 安全", [
+        items = [
             ("查看安全状态", self.security_status), ("防火墙与端口", self.firewall),
+            ("SSH 来源白名单", self.ssh_allowlist),
             ("修改 SSH 端口", self.change_ssh_port),
             ("管理 SSH 公钥", self.keys), ("SSH 登录设置", self.ssh_login),
             ("登录防护（fail2ban）", self.fail2ban),
-        ])
+        ]
+        if not self.carpool_only():
+            items.append(("切换为拼车纯净底座", self.switch_carpool_only))
+        menu("VPS 安全", items)
+
+    @operation("SSH 来源白名单已保存。")
+    def ssh_allowlist(self):
+        from carpool_hardening import CarpoolHardeningError, parse_ssh_allowlist, parse_ssh_client_ip
+        self.m.reload()
+        current_val = self.m.env.get("SSH_SOURCE_ALLOWLIST", "").strip()
+        client_ip = parse_ssh_client_ip(os.environ.get("SSH_CONNECTION", ""))
+        ctx = [("当前 SSH 端口", self.m.env["SSH_PORT"]), ("当前白名单", current_val or "未限制（Anywhere）")]
+        if client_ip:
+            ctx.append(("当前登录来源", f"{client_ip}/32"))
+        def _check(v):
+            raw = "" if v == "-" else v
+            try:
+                return " ".join(parse_ssh_allowlist(raw, ipv4_only=self.carpool_only())) if raw.strip() else ""
+            except CarpoolHardeningError as exc:
+                raise Error(str(exc)) from exc
+        value = ask(
+            "SSH 来源白名单",
+            current_val,
+            context=ctx,
+            help="填写允许连接 SSH 端口的固定跳板机 IP/CIDR（空格或逗号分隔），输入 - 清空恢复 Anywhere。会自动核验包含当前登录来源。",
+            empty_hint="回车保留当前值；输入 - 清空限制。",
+            validate=_check,
+        )
+        normalized = "" if value == "-" else value
+        if normalized == current_val:
+            result("SSH 来源白名单未改变。")
+            return
+        confirm(
+            f"将 SSH 端口 {self.m.env['SSH_PORT']}/tcp 来源限制更新为：\n{normalized or '未限制（Anywhere IPv4）'}",
+            action="应用白名单",
+            danger=bool(normalized),
+        )
+        saved = self.s.set_ssh_allowlist(normalized)
+        result(f"SSH 来源白名单：{saved or '未限制（Anywhere IPv4）'}")
+
+    @operation("已切换为拼车纯净底座模式。")
+    def switch_carpool_only(self):
+        from carpool_hardening import CarpoolHardeningError, parse_ssh_allowlist, parse_ssh_client_ip
+        self.m.reload()
+        client_ip = parse_ssh_client_ip(os.environ.get("SSH_CONNECTION", ""))
+        current_val = self.m.env.get("SSH_SOURCE_ALLOWLIST", "").strip()
+        ctx = [("当前模式", "仅安全防护" if self.security_only() else "完整代理节点")]
+        if client_ip:
+            ctx.append(("当前登录来源", f"{client_ip}/32"))
+        def _check(v):
+            raw = "" if v == "-" else v
+            try:
+                return " ".join(parse_ssh_allowlist(raw, ipv4_only=True)) if raw.strip() else ""
+            except CarpoolHardeningError as exc:
+                raise Error(str(exc)) from exc
+        allowlist = ask(
+            "可选：SSH 跳板机来源白名单",
+            current_val,
+            context=ctx,
+            help="推荐填写固定中转/跳板机 IPv4（如 x.x.x.x/32）；留空或输入 - 则允许任意 IPv4 公钥握手。",
+            empty_hint="直接回车可暂不限制 SSH 来源。",
+            validate=_check,
+        )
+        allowlist = "" if allowlist == "-" else allowlist
+        confirm(
+            "切换为拼车落地机纯净底座（三关一留）：\n"
+            "1. 停止并禁用本机 sing-box 与订阅服务，移除其 UFW 端口放行\n"
+            "2. 关闭 systemd-resolved 5355 LLMNR/mDNS 与 Nginx 默认 80 欢迎页\n"
+            "3. 全局禁用 IPv6（sysctl + UFW IPV6=no）\n"
+            "4. 保留 SSH、fail2ban、已有 mmw-relay 规则与 qemu-guest-agent\n"
+            f"5. SSH 来源限制：{allowlist or '未限制（Anywhere IPv4）'}",
+            action="确认切换为拼车纯净底座",
+            danger=True,
+        )
+        summary = self.s.enable_carpool_only(allowlist)
+        stopped = "、".join(summary.get("stopped_services") or []) or "无运行中的个人代理服务"
+        result(
+            f"已切换为拼车纯净底座模式。\n"
+            f"已停用服务：{stopped}\n"
+            f"SSH 来源限制：{self.m.env.get('SSH_SOURCE_ALLOWLIST') or '未限制（Anywhere IPv4）'}"
+        )
 
     @operation("SSH 端口已更新。")
     def change_ssh_port(self):
@@ -991,8 +1089,22 @@ class Panel:
         raise SystemExit(0)
 
     def install_nodes(self):
-        confirm("已完成服务器安全防护。现在切换到完整安装并部署节点代理？", action="部署节点代理")
-        self.m.update({"SURELAY_SECURITY_ONLY": "false"})
+        if self.carpool_only():
+            confirm(
+                "当前处于拼车落地机纯净底座模式！\n"
+                "在拼车落地机部署个人 sing-box 节点会导致宿主机抓包出现额外源 IP，极易触发超员风控。\n"
+                "确定退出拼车纯净模式并部署个人节点代理？",
+                action="退出拼车模式并部署节点",
+                danger=True,
+            )
+            sysctl_dropin = Path("/etc/sysctl.d/99-surelay-disable-ipv6.conf")
+            if sysctl_dropin.is_file():
+                sysctl_dropin.unlink()
+                run(["sysctl", "-q", "-w", "net.ipv6.conf.all.disable_ipv6=0", "net.ipv6.conf.default.disable_ipv6=0"], check=False)
+            self.m.update({"SURELAY_SECURITY_ONLY": "false", "SURELAY_CARPOOL_ONLY": "false"})
+        else:
+            confirm("已完成服务器安全防护。现在切换到完整安装并部署节点代理？", action="部署节点代理")
+            self.m.update({"SURELAY_SECURITY_ONLY": "false"})
         run(["bash", self.m.root / "install.sh"],
             env={"RRB_MANAGEMENT_LOCK_HELD": "true"}, interactive=True)
         raise SystemExit(0)

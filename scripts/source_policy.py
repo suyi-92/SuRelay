@@ -9,8 +9,8 @@ from typing import Any, Dict, Iterable, List
 
 WEB_PORTS = {80, 443, 8080, 8443}
 POLICY_KEYS = (
-    "PROXY_SOURCE_ALLOWLIST", "WEB_SOURCE_ALLOWLIST", "TCP_PUBLIC_PORT_MAP",
-    "ENABLE_UFW", "ENABLE_IPV6_LISTEN", "SURELAY_SECURITY_ONLY",
+    "PROXY_SOURCE_ALLOWLIST", "WEB_SOURCE_ALLOWLIST", "SSH_SOURCE_ALLOWLIST", "TCP_PUBLIC_PORT_MAP",
+    "ENABLE_UFW", "ENABLE_IPV6_LISTEN", "SURELAY_SECURITY_ONLY", "SURELAY_CARPOOL_ONLY",
     "DIRECT_PORT", "SSH_PORT", "ENABLE_HTTP", "HTTP_PORT", "ENABLE_SOCKS5", "SOCKS5_PORT",
     "ENABLE_SHADOWSOCKS", "SHADOWSOCKS_PORT", "ENABLE_SUBSCRIPTION_SERVER",
     "ENABLE_CUSTOM_DOMAIN", "SUBSCRIPTION_PORT", "SUBSCRIPTION_INTERNAL_PORT",
@@ -101,6 +101,12 @@ def source_policy_plan(env: Dict[str, str], rows: Iterable[Dict[str, Any]] = (),
                        config=None, *, check_mapping: bool = True) -> Dict[str, Any]:
     proxy_sources = parse_allowlist(env.get("PROXY_SOURCE_ALLOWLIST", ""), "PROXY_SOURCE_ALLOWLIST")
     web_sources = parse_allowlist(env.get("WEB_SOURCE_ALLOWLIST", ""), "WEB_SOURCE_ALLOWLIST")
+    ssh_sources = parse_allowlist(env.get("SSH_SOURCE_ALLOWLIST", ""), "SSH_SOURCE_ALLOWLIST")
+    if enabled(env, "SURELAY_CARPOOL_ONLY"):
+        if any(ipaddress.ip_network(item, strict=False).version == 6 for item in ssh_sources):
+            raise SourcePolicyError("SURELAY_CARPOOL_ONLY=true 时已禁用 IPv6，SSH_SOURCE_ALLOWLIST 只允许填写 IPv4/CIDR。")
+    if ssh_sources and not enabled(env, "ENABLE_UFW"):
+        raise SourcePolicyError("配置 SSH_SOURCE_ALLOWLIST 时必须保留 ENABLE_UFW=true。")
     mapping = parse_public_port_map(env.get("TCP_PUBLIC_PORT_MAP", ""))
     ipv6 = enabled(env, "ENABLE_IPV6_LISTEN")
     endpoints = []

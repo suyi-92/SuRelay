@@ -218,17 +218,23 @@ prepare_ssh_log() {
 }
 
 ensure_ufw_ipv6() {
-  [[ "$ENABLE_IPV6_LISTEN" == true ]] || return 0
-  local defaults=/etc/default/ufw
+  local defaults=/etc/default/ufw target=""
+  if [[ "${SURELAY_CARPOOL_ONLY:-false}" == true ]]; then
+    target="no"
+  elif [[ "$ENABLE_IPV6_LISTEN" == true ]]; then
+    target="yes"
+  else
+    return 0
+  fi
   backup_path "$defaults"
   if is_dry_run; then
-    log "DRY-RUN: set IPV6=yes in $defaults"
+    log "DRY-RUN: set IPV6=$target in $defaults"
   else
     [[ -f "$defaults" ]] || die "找不到 UFW 配置 $defaults"
     if grep -Eq '^[[:space:]]*IPV6=' "$defaults"; then
-      sed -i -E 's/^[[:space:]]*IPV6=.*/IPV6=yes/' "$defaults"
+      sed -i -E "s/^[[:space:]]*IPV6=.*/IPV6=${target}/" "$defaults"
     else
-      printf '\nIPV6=yes\n' >>"$defaults"
+      printf '\nIPV6=%s\n' "$target" >>"$defaults"
     fi
   fi
 }

@@ -55,6 +55,7 @@ usage() {
   sudo bash install.sh
   sudo bash install.sh --update
   sudo bash install.sh --security-only
+  sudo bash install.sh --carpool-only
   sudo bash install.sh --uninstall
   sudo bash install.sh --reset
   sudo bash install.sh --redeploy
@@ -64,6 +65,7 @@ usage() {
 选项：
       --update              更新脚本并安装 sr 命令，保留现有服务、配置和节点身份
       --security-only       只配置 SSH、fail2ban 和 UFW，不安装 sing-box、订阅或节点
+      --carpool-only        拼车落地机纯净底座（SSH+fail2ban+UFW，禁 sing-box/IPv6/5355，可选锁跳板 IP）
       --uninstall           备份后卸载本项目部署，保留 SSH 和系统软件包
       --reset               备份并卸载项目配置与服务，再重新填写配置安装
       --redeploy            清空 SuRelay 属性并重新引导部署，新 SSH 验证后关闭旧入口
@@ -80,6 +82,8 @@ usage() {
 确认词为 REDEPLOY；存在已清理的未完成交接时，继续原安装。
 --security-only 会创建安全配置并执行 SSH 二阶段加固、fail2ban 和 UFW；不会创建
 sing-box、订阅服务、Reality 密钥或任何客户端节点。已有项目配置不会被重置。
+--carpool-only 在 --security-only 基础上额外停用 sing-box/订阅、关闭 5355 LLMNR 与
+Nginx 默认 80 页、全局禁用 IPv6、保留已有 mmw-relay 规则与 qemu-guest-agent，可选锁死 SSH 来源 IP。
 EOF
 }
 
@@ -99,6 +103,11 @@ parse_args() {
       --security-only)
         [[ "$INSTALL_MODE" == "full" ]] || die "--security-only 不能与其他维护模式合用。"
         INSTALL_MODE="security-only"
+        shift
+        ;;
+      --carpool-only)
+        [[ "$INSTALL_MODE" == "full" ]] || die "--carpool-only 不能与其他维护模式合用。"
+        INSTALL_MODE="carpool-only"
         shift
         ;;
       --reset)
@@ -814,7 +823,9 @@ run_install_phase() {
     singbox) label="安装 sing-box、生成节点及配置域名" ;;
     firewall) label="应用防火墙规则" ;;
     validate)
-      if [[ "${SURELAY_SECURITY_ONLY:-false}" == "true" || "$INSTALL_MODE" == "security-only" ]]; then
+      if [[ "${SURELAY_CARPOOL_ONLY:-false}" == "true" || "$INSTALL_MODE" == "carpool-only" ]]; then
+        label="验证拼车纯净底座、SSH 与防火墙"
+      elif [[ "${SURELAY_SECURITY_ONLY:-false}" == "true" || "$INSTALL_MODE" == "security-only" ]]; then
         label="验证 SSH、防火墙和登录防护"
       else
         label="验证服务与节点"
@@ -836,7 +847,10 @@ run_install_flow() {
   source "$project_dir/config.env"
   export RRB_INSTALL_FLOW=true
   configured_ssh_port="${SSH_PORT:-22}"
-  if [[ "$INSTALL_MODE" == "security-only" || "${SURELAY_SECURITY_ONLY:-false}" == "true" || "${RRB_SECURITY_ONLY:-false}" == "true" ]]; then
+  if [[ "$INSTALL_MODE" == "carpool-only" || "${SURELAY_CARPOOL_ONLY:-false}" == "true" || "${RRB_CARPOOL_ONLY:-false}" == "true" ]]; then
+    security_only_mode=true
+    export RRB_CARPOOL_ONLY=true RRB_SECURITY_ONLY=true
+  elif [[ "$INSTALL_MODE" == "security-only" || "${SURELAY_SECURITY_ONLY:-false}" == "true" || "${RRB_SECURITY_ONLY:-false}" == "true" ]]; then
     security_only_mode=true
     export RRB_SECURITY_ONLY=true
   fi
@@ -898,7 +912,11 @@ run_install_flow() {
     run_install_phase firewall
     run_install_phase validate
     cleanup_install_session_firewall
-    printf '\n安全防护部署完成：未安装 sing-box、订阅服务或客户端节点。\n'
+    if [[ "${RRB_CARPOOL_ONLY:-false}" == "true" || "${SURELAY_CARPOOL_ONLY:-false}" == "true" ]]; then
+      printf '\n拼车纯净底座部署完成：未安装个人代理节点，已关闭 5355 LLMNR 与 IPv6，保留 qemu-guest-agent。\n'
+    else
+      printf '\n安全防护部署完成：未安装 sing-box、订阅服务或客户端节点。\n'
+    fi
     return 0
   fi
   run_install_phase singbox
@@ -934,17 +952,36 @@ configure_install() {
   local project_dir="$1" default_ip
   if [[ -f "$project_dir/config.env" ]]; then
     info "沿用现有 config.env 和出口列表；修改方法见 README。"
-    if [[ "$INSTALL_MODE" != "security-only" ]] && ! grep -Eq "^[[:space:]]*SURELAY_SECURITY_ONLY=(true|'true')" "$project_dir/config.env"; then
+    if [[ "$INSTALL_MODE" == "carpool-only" ]]; then
+      python3 - "$project_dir/config.env" "$project_dir/scripts" <<'PY'
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[2])
+from surelay_core import atomic, env_text
+cfg = Path(sys.argv[1])
+atomic(cfg, env_text(cfg.read_text(encoding="utf-8"), {
+    "SURELAY_CARPOOL_ONLY": "true",
+    "SURELAY_SECURITY_ONLY": "true",
+    "ENABLE_IPV6_LISTEN": "false",
+    "ENABLE_CUSTOM_DOMAIN": "false",
+    "ENABLE_SUBSCRIPTION_SERVER": "false",
+}))
+PY
+    elif [[ "$INSTALL_MODE" != "security-only" ]] && ! grep -Eq "^[[:space:]]*SURELAY_(SECURITY|CARPOOL)_ONLY=(true|'true'|\"true\")" "$project_dir/config.env"; then
       ensure_proxy_lists "$project_dir"
     fi
     return 0
   fi
   default_ip="$(public_ipv4)"
   local -a wizard_args=(--project-dir "$project_dir" --ipv4 "$default_ip")
-  [[ "$INSTALL_MODE" != "security-only" ]] || wizard_args+=(--security-only)
+  if [[ "$INSTALL_MODE" == "carpool-only" ]]; then
+    wizard_args+=(--carpool-only)
+  elif [[ "$INSTALL_MODE" == "security-only" ]]; then
+    wizard_args+=(--security-only)
+  fi
   RRB_INPUT_TTY="$INPUT_TTY" python3 "$project_dir/scripts/surelay_install.py" "${wizard_args[@]}" \
     || die "安装向导未完成；未执行部署。"
-  if [[ "$INSTALL_MODE" != "security-only" ]]; then
+  if [[ "$INSTALL_MODE" != "security-only" && "$INSTALL_MODE" != "carpool-only" ]]; then
     ensure_proxy_lists "$project_dir"
   fi
 }
@@ -996,7 +1033,7 @@ main() {
     info "更新完成。输入 sr 打开 SuRelay；节点与订阅保持原样。"
     return 0
   fi
-  if [[ "$INSTALL_MODE" == "full" || "$INSTALL_MODE" == "redeploy" || "$INSTALL_MODE" == "security-only" || "$INSTALL_MODE" == "ipv6-node" ]]; then
+  if [[ "$INSTALL_MODE" == "full" || "$INSTALL_MODE" == "redeploy" || "$INSTALL_MODE" == "security-only" || "$INSTALL_MODE" == "carpool-only" || "$INSTALL_MODE" == "ipv6-node" ]]; then
     resume_redeploy "$project_dir"
   fi
   run_logged bash "$project_dir/surelay.sh" --install-command

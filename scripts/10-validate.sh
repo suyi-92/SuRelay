@@ -63,13 +63,24 @@ if [[ "$SINGBOX_ONLY" != "true" ]]; then
   fi
 fi
 
+if [[ "${SURELAY_CARPOOL_ONLY:-false}" == "true" || -n "${SSH_SOURCE_ALLOWLIST:-}" ]]; then
+  _validate_carpool_args=(--config-env "$RRB_CONFIG_FILE" --validate)
+  is_dry_run && _validate_carpool_args+=(--dry-run)
+  python3 "$SCRIPT_DIR/carpool_hardening.py" "${_validate_carpool_args[@]}" >>"$LOG_FILE" \
+    || die "拼车纯净底座 / SSH 来源白名单校验未通过；详见日志。"
+fi
+
 if [[ "$SURELAY_SECURITY_ONLY" == "true" ]]; then
   if [[ "$RRB_VERBOSE" != "true" ]]; then
-    printf '安全防护验证完成。\n'
+    if [[ "${SURELAY_CARPOOL_ONLY:-false}" == "true" ]]; then
+      printf '拼车纯净底座验证完成。\n'
+    else
+      printf '安全防护验证完成。\n'
+    fi
   else
     cat <<EOF
 
-安全防护验证完成。未检查 sing-box、订阅服务或节点端口。
+$(if [[ "${SURELAY_CARPOOL_ONLY:-false}" == "true" ]]; then printf '拼车纯净底座验证完成（已核验无 sing-box/订阅、无 5355 监听、IPv6 已禁用）。'; else printf '安全防护验证完成。未检查 sing-box、订阅服务或节点端口。'; fi)
 EOF
   fi
   exit 0

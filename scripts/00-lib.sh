@@ -264,11 +264,15 @@ load_config() {
   : "${ENABLE_FAIL2BAN:=true}"
   : "${FAIL2BAN_SSH_LOG:=/var/log/messages}"
   : "${ENABLE_IPV6_LISTEN:=false}"
+  : "${SURELAY_CARPOOL_ONLY:=${RRB_CARPOOL_ONLY:-false}}"
+  if [[ "${RRB_CARPOOL_ONLY:-false}" == "true" ]]; then
+    SURELAY_CARPOOL_ONLY=true
+  fi
   : "${SURELAY_SECURITY_ONLY:=${RRB_SECURITY_ONLY:-false}}"
-  if [[ "${RRB_SECURITY_ONLY:-false}" == "true" ]]; then
+  if [[ "${RRB_SECURITY_ONLY:-false}" == "true" || "$SURELAY_CARPOOL_ONLY" == "true" ]]; then
     SURELAY_SECURITY_ONLY=true
   fi
-  export SURELAY_SECURITY_ONLY
+  export SURELAY_SECURITY_ONLY SURELAY_CARPOOL_ONLY
   : "${CSV_PATH:=./home-proxies.csv}"
   : "${UPSTREAM_NODES_PATH:=./upstream-nodes.txt}"
   if [[ -z "${RRB_STATE_DIR:-}" && -d /etc/reality-relay-bootstrap && ! -e /etc/surelay ]]; then
@@ -320,6 +324,7 @@ load_config() {
   : "${REALITY_MAX_TIME_DIFFERENCE:=1m}"
   : "${PROXY_SOURCE_ALLOWLIST:=}"
   : "${WEB_SOURCE_ALLOWLIST:=}"
+  : "${SSH_SOURCE_ALLOWLIST:=}"
   : "${TCP_PUBLIC_PORT_MAP:=}"
   : "${CLIENT_FINGERPRINT:=chrome}"
   : "${CLIENT_UDP:=true}"
@@ -528,6 +533,11 @@ validate_config_basics() {
   validate_bool ENABLE_FAIL2BAN
   validate_bool ENABLE_IPV6_LISTEN
   validate_bool SURELAY_SECURITY_ONLY
+  validate_bool SURELAY_CARPOOL_ONLY
+  if [[ "$SURELAY_CARPOOL_ONLY" == "true" ]]; then
+    [[ "$SURELAY_SECURITY_ONLY" == "true" ]] || die "SURELAY_CARPOOL_ONLY=true 时必须保持 SURELAY_SECURITY_ONLY=true"
+    [[ "$ENABLE_IPV6_LISTEN" == "false" ]] || die "SURELAY_CARPOOL_ONLY=true 时必须保持 ENABLE_IPV6_LISTEN=false"
+  fi
   validate_bool ENABLE_CUSTOM_DOMAIN
   validate_bool LE_STAGING
   validate_bool CLOUDFLARE_CREATE_ZONE
@@ -608,15 +618,15 @@ validate_config_basics() {
     used_ports+="$value "
   done
   # The same parser is used by Python generation, CLI phases and service guards.
-  python3 - "$SCRIPT_DIR" "$PROXY_SOURCE_ALLOWLIST" "$WEB_SOURCE_ALLOWLIST" "$TCP_PUBLIC_PORT_MAP" \
-    "$ENABLE_UFW" "$ENABLE_IPV6_LISTEN" "$SURELAY_SECURITY_ONLY" "$DIRECT_PORT" "$SSH_PORT" \
+  python3 - "$SCRIPT_DIR" "$PROXY_SOURCE_ALLOWLIST" "$WEB_SOURCE_ALLOWLIST" "$SSH_SOURCE_ALLOWLIST" "$TCP_PUBLIC_PORT_MAP" \
+    "$ENABLE_UFW" "$ENABLE_IPV6_LISTEN" "$SURELAY_SECURITY_ONLY" "$SURELAY_CARPOOL_ONLY" "$DIRECT_PORT" "$SSH_PORT" \
     "$ENABLE_HTTP" "$HTTP_PORT" "$ENABLE_SOCKS5" "$SOCKS5_PORT" "$ENABLE_SHADOWSOCKS" "$SHADOWSOCKS_PORT" \
     "$ENABLE_SUBSCRIPTION_SERVER" "$ENABLE_CUSTOM_DOMAIN" "$SUBSCRIPTION_PORT" "$SUBSCRIPTION_INTERNAL_PORT" "$SERVER_IP_IPV6" <<'PY' || die "来源白名单配置校验失败。"
 import sys
 sys.path.insert(0, sys.argv[1])
 from source_policy import SourcePolicyError, validate_source_policy
-keys = ('PROXY_SOURCE_ALLOWLIST', 'WEB_SOURCE_ALLOWLIST', 'TCP_PUBLIC_PORT_MAP', 'ENABLE_UFW',
-        'ENABLE_IPV6_LISTEN', 'SURELAY_SECURITY_ONLY', 'DIRECT_PORT', 'SSH_PORT', 'ENABLE_HTTP',
+keys = ('PROXY_SOURCE_ALLOWLIST', 'WEB_SOURCE_ALLOWLIST', 'SSH_SOURCE_ALLOWLIST', 'TCP_PUBLIC_PORT_MAP', 'ENABLE_UFW',
+        'ENABLE_IPV6_LISTEN', 'SURELAY_SECURITY_ONLY', 'SURELAY_CARPOOL_ONLY', 'DIRECT_PORT', 'SSH_PORT', 'ENABLE_HTTP',
         'HTTP_PORT', 'ENABLE_SOCKS5', 'SOCKS5_PORT', 'ENABLE_SHADOWSOCKS', 'SHADOWSOCKS_PORT',
         'ENABLE_SUBSCRIPTION_SERVER', 'ENABLE_CUSTOM_DOMAIN', 'SUBSCRIPTION_PORT',
         'SUBSCRIPTION_INTERNAL_PORT', 'SERVER_IP_IPV6')

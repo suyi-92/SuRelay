@@ -162,7 +162,9 @@ def defaults(env: Dict[str, str]) -> Dict[str, str]:
         "ENABLE_UFW": "true",
         "ENABLE_FAIL2BAN": "true",
         "ENABLE_IPV6_LISTEN": "false",
-        "SURELAY_SECURITY_ONLY": "false",
+        "SURELAY_SECURITY_ONLY": "true" if merged.get("SURELAY_CARPOOL_ONLY", "").lower() == "true" else "false",
+        "SURELAY_CARPOOL_ONLY": "false",
+        "SSH_SOURCE_ALLOWLIST": "",
         "CSV_PATH": "./home-proxies.csv",
         "UPSTREAM_NODES_PATH": "./upstream-nodes.txt",
         "RRB_STATE_DIR": state_dir,
@@ -521,6 +523,13 @@ def validate_env(env: Dict[str, str]) -> None:
     direct_port = as_port(env, "DIRECT_PORT")
     if env.get("SURELAY_SECURITY_ONLY", "false") not in {"true", "false"}:
         raise ConfigError("SURELAY_SECURITY_ONLY 必须是 true 或 false")
+    if env.get("SURELAY_CARPOOL_ONLY", "false") not in {"true", "false"}:
+        raise ConfigError("SURELAY_CARPOOL_ONLY 必须是 true 或 false")
+    if env.get("SURELAY_CARPOOL_ONLY") == "true":
+        if env.get("SURELAY_SECURITY_ONLY") != "true":
+            raise ConfigError("SURELAY_CARPOOL_ONLY=true 时必须同时保持 SURELAY_SECURITY_ONLY=true")
+        if env.get("ENABLE_IPV6_LISTEN") == "true":
+            raise ConfigError("SURELAY_CARPOOL_ONLY=true 时必须保持 ENABLE_IPV6_LISTEN=false")
     if direct_port == as_port(env, "SSH_PORT") and env.get("SURELAY_SECURITY_ONLY") != "true":
         raise ConfigError("DIRECT_PORT 不能与 SSH_PORT 相同")
     start = as_port(env, "HOME_PORT_START")

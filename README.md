@@ -18,7 +18,15 @@
    bash <(wget -qO- https://raw.githubusercontent.com/suyi-92/SuRelay/main/install.sh) --security-only
    ```
 
+3. 拼车落地机专用纯净底座（三关一留）：
+
+   ```bash
+   bash <(wget -qO- https://raw.githubusercontent.com/suyi-92/SuRelay/main/install.sh) --carpool-only
+   ```
+
 第二条指令仍会先配置 root 公钥并要求新终端验证登录，再关闭密码登录；随后安装 fail2ban、启用 UFW 并只确保 SSH 端口放行。它不会安装 sing-box、订阅服务、Reality 密钥或客户端节点。已有项目配置不会被重置，已有其他 UFW 规则也会保留。完成后输入 `sr`，选择主菜单的“部署节点代理”，即可继续安装 sing-box；订阅服务保持关闭时，可在“高级维护 → 编辑高级配置并应用”中开启。
+
+第三条 `--carpool-only` 专为接入妙妙屋X等面板的**家宽拼车落地机**设计：在 `--security-only` 基础上自动完成「三关一留」硬化——停用并移除本机 `sing-box` 与订阅服务（防个人代理与拼车流量混跑）、关闭 `systemd-resolved` `5355`（LLMNR/mDNS）与 Nginx 默认 `:80` 欢迎页、全局禁用 IPv6（`sysctl` + `/etc/default/ufw` `IPV6=no`，防双栈绕过与多源暴露），同时完整保留 `qemu-guest-agent` 与已有的 `mmw-relay` 白名单规则。向导及 `sr → VPS 安全 → SSH 来源白名单` 支持将 `SSH_PORT/tcp` 进一步锁定到固定跳板机 `/32` IP（自带当前活跃 `$SSH_CONNECTION` 防自锁校验）；已有 `SuRelay` 机器也可直接在 `sr → VPS 安全 → 切换为拼车纯净底座` 一键转换。
 
 ## 旧安装如何更新
 

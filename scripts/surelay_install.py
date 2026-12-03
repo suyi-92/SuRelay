@@ -12,6 +12,7 @@ import sys
 from surelay_core import Error, GEN, Manager, ROOT, atomic, env_text, port, random_high_ports
 from surelay_terminal import STEP_NEXT, STEP_PREVIOUS, Terminal, current
 from surelay import ask, Cancelled, pick
+from carpool_hardening import CarpoolHardeningError, check_ssh_session_covered, parse_ssh_allowlist, parse_ssh_client_ip
 
 
 PROTOCOLS = (
@@ -49,15 +50,18 @@ def subdomain(value):
     return value
 
 
-def initial_values(address="", security_only=False):
+def initial_values(address="", security_only=False, carpool_only=False):
+    security_only = security_only or carpool_only
     # Generate once per draft. Back/next never regenerates ports or credentials.
     keys = ["SSH_PORT", "DIRECT_PORT", "SUBSCRIPTION_INTERNAL_PORT", "NGINX_FALLBACK_PORT",
             "HY2_PORT", "SOCKS5_PORT", "SHADOWSOCKS_PORT", "HTTP_PORT"]
     values = dict(zip(keys, map(str, random_high_ports(len(keys), reserved=(443,)))))
     values.update({
-        "SERVER_ALIAS": "security-only" if security_only else "",
+        "SERVER_ALIAS": "carpool-landing" if carpool_only else ("security-only" if security_only else ""),
         "SERVER_IP_IPV4": address, "SERVER_IP_IPV6": "", "ENABLE_IPV6_LISTEN": "false",
         "SURELAY_SECURITY_ONLY": str(security_only).lower(),
+        "SURELAY_CARPOOL_ONLY": str(carpool_only).lower(),
+        "SSH_SOURCE_ALLOWLIST": "",
         "ENABLE_CUSTOM_DOMAIN": str(not security_only).lower(),
         "ENABLE_SUBSCRIPTION_SERVER": str(not security_only).lower(),
         "SUBSCRIPTION_PORT": "", "SUBSCRIPTION_TARGET": "ClashMeta",
@@ -89,11 +93,15 @@ def prepare_values(values):
 
 
 class Wizard:
-    def __init__(self, values, *, security_only=False, protocol_only=False, validate_extra=None, redeploy=False):
+    def __init__(self, values, *, security_only=False, carpool_only=False, protocol_only=False, validate_extra=None, redeploy=False):
         self.values = dict(values)
-        for key in ("PROXY_SOURCE_ALLOWLIST", "WEB_SOURCE_ALLOWLIST", "TCP_PUBLIC_PORT_MAP"):
+        for key in ("PROXY_SOURCE_ALLOWLIST", "WEB_SOURCE_ALLOWLIST", "SSH_SOURCE_ALLOWLIST", "TCP_PUBLIC_PORT_MAP"):
             self.values.setdefault(key, "")
-        self.security_only, self.protocol_only = security_only, protocol_only
+        self.carpool_only = carpool_only or (self.values.get("SURELAY_CARPOOL_ONLY") == "true")
+        self.security_only, self.protocol_only = (security_only or self.carpool_only), protocol_only
+        if self.carpool_only:
+            self.values["SURELAY_CARPOOL_ONLY"] = "true"
+            self.values["SURELAY_SECURITY_ONLY"] = "true"
         self.redeploy = redeploy
         self.keys_confirmed = protocol_only
         self.validate_extra = validate_extra
@@ -196,8 +204,15 @@ class Wizard:
                 self.error = str(exc)
 
     def port_fields(self):
+        client_ip = parse_ssh_client_ip(os.environ.get("SSH_CONNECTION", ""))
+        ssh_hint = "留空允许任意 IPv4 公钥握手；填写固定跳板机 IP/CIDR（空格或逗号分隔）可仅对该来源开放 SSH。"
+        if client_ip:
+            ssh_hint += f" 当前 SSH 会话来源：{client_ip}/32。"
         fields = [self.field("SSH_PORT", "SSH 端口", validate=port,
-                             help="本机监听端口；稍后在新终端验证登录。")]
+                             help="本机监听端口；稍后在新终端验证登录。"),
+                  self.field("SSH_SOURCE_ALLOWLIST", "SSH 来源白名单（可选）",
+                             validate=lambda v: " ".join(parse_ssh_allowlist(v, ipv4_only=self.carpool_only)) if v.strip() else "",
+                             help=ssh_hint)]
         if not self.security_only:
             fields += [self.field("DIRECT_PORT", "VLESS / 域名 HTTPS 入口", validate=port),
                        self.field("SUBSCRIPTION_INTERNAL_PORT", "订阅服务端口", validate=port),
@@ -328,6 +343,12 @@ class Wizard:
                 raise Error("重新部署需明确填写管理员公钥，可填写原公钥。")
             if not self.keys_confirmed:
                 raise Error("请录入管理员公钥，或明确选择复用已有公钥。")
+            try:
+                ssh_nets = parse_ssh_allowlist(values.get("SSH_SOURCE_ALLOWLIST", ""), ipv4_only=self.carpool_only)
+                check_ssh_session_covered(ssh_nets, os.environ.get("SSH_CONNECTION", ""))
+            except CarpoolHardeningError as exc:
+                raise Error(str(exc)) from exc
+            values["SSH_SOURCE_ALLOWLIST"] = " ".join(ssh_nets)
         if values["ENABLE_CUSTOM_DOMAIN"] == "true" and not self.protocol_only:
             subdomain(self.subdomain_value())
             for key in ("CUSTOM_DOMAIN", "CLOUDFLARE_ZONE_NAME"):
@@ -347,6 +368,11 @@ class Wizard:
         v = self.values
         lines = [f"节点：{v.get('SERVER_ALIAS') or '待填写'} · {v.get('SERVER_IP_IPV4') or '待填写'}",
                  f"SSH：{v['SSH_PORT']}"]
+        if self.carpool_only:
+            lines.append("模式：拼车落地机纯净底座（禁 sing-box / 禁 IPv6 / 关 5355 LLMNR / 留 qemu-guest-agent）")
+            lines.append("SSH 来源限制：" + (v.get("SSH_SOURCE_ALLOWLIST") or "未限制（Anywhere IPv4）"))
+        elif v.get("SSH_SOURCE_ALLOWLIST"):
+            lines.append("SSH 来源限制：" + v["SSH_SOURCE_ALLOWLIST"])
         if not self.security_only:
             lines += [f"主入口：{v['DIRECT_PORT']} · 订阅：{v['SUBSCRIPTION_INTERNAL_PORT']} · 静态页：{v['NGINX_FALLBACK_PORT']}",
                       "协议：VLESS Reality" + "".join("、" + label for key, label, _ in PROTOCOLS if v.get("ENABLE_" + key) == "true"),
@@ -424,6 +450,7 @@ def main():
     parser.add_argument("--project-dir", type=Path, default=ROOT)
     parser.add_argument("--ipv4", default="")
     parser.add_argument("--security-only", action="store_true")
+    parser.add_argument("--carpool-only", action="store_true")
     parser.add_argument("--plain", action="store_true")
     args = parser.parse_args()
     tty = os.environ.get("RRB_INPUT_TTY", "/dev/tty")
@@ -437,8 +464,13 @@ def main():
             sys.stdin, sys.stdout = source, sink
             try:
                 with Terminal(enabled=not args.plain):
-                    values = Wizard(initial_values(args.ipv4, args.security_only), security_only=args.security_only,
-                                    redeploy=redeploy, validate_extra=validate_extra).run()
+                    values = Wizard(
+                        initial_values(args.ipv4, args.security_only, args.carpool_only),
+                        security_only=args.security_only,
+                        carpool_only=args.carpool_only,
+                        redeploy=redeploy,
+                        validate_extra=validate_extra,
+                    ).run()
                 save_config(args.project_dir, values)
             finally:
                 sys.stdin, sys.stdout = original

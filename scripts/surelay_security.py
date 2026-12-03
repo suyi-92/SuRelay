@@ -13,6 +13,13 @@ from pathlib import Path
 
 from surelay_core import Error, GEN, Snapshot, atomic, port, run
 from surelay_terminal import notice
+from carpool_hardening import (
+    CarpoolHardener,
+    CarpoolHardeningError,
+    check_ssh_session_covered,
+    parse_ssh_allowlist,
+    ufw_from_arg,
+)
 
 SSH_BEGIN = "# BEGIN SuRelay SSH settings"
 SSH_END = "# END SuRelay SSH settings"
@@ -231,6 +238,78 @@ class Security:
             ports.add((int(self.m.env["NGINX_FALLBACK_PORT"]), "tcp"))
         return ports
 
+    def _allow_ssh_port_in_ufw(self, target_port):
+        carpool = self.m.env.get("SURELAY_CARPOOL_ONLY", "false") == "true"
+        try:
+            networks = parse_ssh_allowlist(self.m.env.get("SSH_SOURCE_ALLOWLIST", ""), ipv4_only=carpool)
+            check_ssh_session_covered(networks, os.environ.get("SSH_CONNECTION", ""))
+        except CarpoolHardeningError as exc:
+            raise Error(str(exc)) from exc
+        if networks:
+            for net in networks:
+                run(["ufw", "allow", "proto", "tcp", "from", ufw_from_arg(net), "to", "any",
+                     "port", str(target_port), "comment", "surelay SSH allowlist"])
+        else:
+            run(["ufw", "allow", f"{target_port}/tcp", "comment", "surelay SSH current port"])
+
+    def set_ssh_allowlist(self, raw_value):
+        if self.m.env.get("ENABLE_UFW", "true") != "true" or not shutil.which("ufw"):
+            raise Error("设置 SSH 来源白名单需要先启用 UFW 防火墙。")
+        carpool = self.m.env.get("SURELAY_CARPOOL_ONLY", "false") == "true"
+        try:
+            networks = parse_ssh_allowlist(raw_value or "", ipv4_only=carpool)
+            check_ssh_session_covered(networks, os.environ.get("SSH_CONNECTION", ""))
+        except CarpoolHardeningError as exc:
+            raise Error(str(exc)) from exc
+        normalized = " ".join(networks)
+        backup = Snapshot([self.m.config, Path("/etc/ufw/user.rules"), Path("/etc/ufw/user6.rules")])
+        try:
+            self.m.update({"SSH_SOURCE_ALLOWLIST": normalized})
+            CarpoolHardener(self.m.env).apply(ssh_only=True)
+            CarpoolHardener(self.m.env).validate()
+        except BaseException as exc:
+            backup.restore()
+            self.m.reload()
+            run(["ufw", "reload"], check=False)
+            if isinstance(exc, CarpoolHardeningError):
+                raise Error(str(exc)) from exc
+            raise
+        return normalized
+
+    def enable_carpool_only(self, raw_ssh_allowlist=None):
+        raw_val = self.m.env.get("SSH_SOURCE_ALLOWLIST", "") if raw_ssh_allowlist is None else raw_ssh_allowlist
+        try:
+            networks = parse_ssh_allowlist(raw_val or "", ipv4_only=True)
+            check_ssh_session_covered(networks, os.environ.get("SSH_CONNECTION", ""))
+        except CarpoolHardeningError as exc:
+            raise Error(str(exc)) from exc
+        normalized = " ".join(networks)
+        backup = Snapshot([
+            self.m.config,
+            Path("/etc/ufw/user.rules"),
+            Path("/etc/ufw/user6.rules"),
+            Path("/etc/default/ufw"),
+        ])
+        try:
+            self.m.update({
+                "SURELAY_CARPOOL_ONLY": "true",
+                "SURELAY_SECURITY_ONLY": "true",
+                "ENABLE_IPV6_LISTEN": "false",
+                "ENABLE_CUSTOM_DOMAIN": "false",
+                "ENABLE_SUBSCRIPTION_SERVER": "false",
+                "SSH_SOURCE_ALLOWLIST": normalized,
+            })
+            summary = CarpoolHardener(self.m.env).apply()
+            CarpoolHardener(self.m.env).validate()
+        except BaseException as exc:
+            backup.restore()
+            self.m.reload()
+            run(["ufw", "reload"], check=False)
+            if isinstance(exc, CarpoolHardeningError):
+                raise Error(str(exc)) from exc
+            raise
+        return summary
+
     def change_ssh_port(self, new, confirm_login, *, stage=False):
         new = port(new)
         current = self.effective()
@@ -277,7 +356,7 @@ class Security:
                 atomic(path, "".join(lines), path.stat().st_mode & 0o777)
             both = list(dict.fromkeys([*old_ports, new]))
             if self.m.env.get("ENABLE_UFW", "true") == "true" and shutil.which("ufw"):
-                run(["ufw", "allow", f"{new}/tcp", "comment", "surelay SSH current port"])
+                self._allow_ssh_port_in_ufw(new)
             self.set_ssh_ports(both, socket_active)
             effective_ports = {line.split()[1] for line in self.effective().splitlines() if line.startswith("port ")}
             if set(both) != effective_ports:
@@ -319,7 +398,7 @@ class Security:
         backup = Snapshot(paths)
         try:
             if self.m.env.get("ENABLE_UFW", "true") == "true" and shutil.which("ufw"):
-                run(["ufw", "allow", f"{new}/tcp", "comment", "surelay SSH current port"])
+                self._allow_ssh_port_in_ufw(new)
             self.m.update({"SSH_PORT": new})
             if (self.m.env["ENABLE_FAIL2BAN"] == "true"
                     and shutil.which("fail2ban-client")

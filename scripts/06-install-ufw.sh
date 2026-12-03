@@ -18,7 +18,6 @@ if [[ "${RRB_SKIP_PACKAGE_INSTALL:-false}" != true ]] || ! command -v ufw >/dev/
 fi
 ensure_ufw_ipv6
 
-run ufw allow "${SSH_PORT}/tcp" comment "surelay SSH current port"
 if [[ "${RRB_INSTALL_FLOW:-false}" == "true" && -n "${SSH_CONNECTION:-}" ]]; then
   read -r _ssh_client_ip _ssh_client_port _ssh_local_ip _ssh_connected_port <<<"$SSH_CONNECTION" || true
   if [[ "${_ssh_connected_port:-}" =~ ^[0-9]+$ ]] \
@@ -29,4 +28,18 @@ if [[ "${RRB_INSTALL_FLOW:-false}" == "true" && -n "${SSH_CONNECTION:-}" ]]; the
     info "已临时保护当前安装会话来源 ${_ssh_client_ip} -> tcp/${_ssh_connected_port}，部署完成后自动移除。"
   fi
 fi
-info "已先放行当前 SSH 端口 $SSH_PORT/tcp。启用 UFW 后必须另开窗口测试 SSH。"
+
+if [[ -n "${SSH_SOURCE_ALLOWLIST:-}" ]]; then
+  _ssh_sync_args=(--config-env "$RRB_CONFIG_FILE" --ssh-only)
+  is_dry_run && _ssh_sync_args+=(--dry-run)
+  [[ "${RRB_FORCE_SSH_ALLOWLIST:-false}" != "true" ]] || _ssh_sync_args+=(--force-ssh-allowlist)
+  python3 "$SCRIPT_DIR/carpool_hardening.py" "${_ssh_sync_args[@]}" >>"$LOG_FILE" \
+    || die "SSH 来源白名单规则同步失败；未启用 UFW。"
+  info "已按 SSH_SOURCE_ALLOWLIST 放行 SSH 端口 $SSH_PORT/tcp。启用 UFW 后必须另开窗口测试 SSH。"
+else
+  run ufw allow "${SSH_PORT}/tcp" comment "surelay SSH current port"
+  if command -v ufw >/dev/null 2>&1 && ! is_dry_run; then
+    python3 "$SCRIPT_DIR/carpool_hardening.py" --config-env "$RRB_CONFIG_FILE" --ssh-only >>"$LOG_FILE" || true
+  fi
+  info "已先放行当前 SSH 端口 $SSH_PORT/tcp。启用 UFW 后必须另开窗口测试 SSH。"
+fi

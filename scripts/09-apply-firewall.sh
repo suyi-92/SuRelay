@@ -70,7 +70,16 @@ ensure_active_ssh_conntrack_liberal() {
 }
 
 if [[ "$SURELAY_SECURITY_ONLY" == "true" ]]; then
-  info "安全防护模式：只确保 SSH 端口 $SSH_PORT/tcp，保留现有其他 UFW 规则。"
+  if [[ "${SURELAY_CARPOOL_ONLY:-false}" == "true" ]]; then
+    info "拼车纯净底座模式：执行三关一留硬化（停用 sing-box/订阅、关 5355 LLMNR 与默认 80 页、全局禁用 IPv6、保留已有 mmw-relay 与 qemu-guest-agent）。"
+    _carpool_args=(--config-env "$RRB_CONFIG_FILE" --apply)
+    is_dry_run && _carpool_args+=(--dry-run)
+    [[ "${RRB_FORCE_SSH_ALLOWLIST:-false}" != "true" ]] || _carpool_args+=(--force-ssh-allowlist)
+    python3 "$SCRIPT_DIR/carpool_hardening.py" "${_carpool_args[@]}" >>"$LOG_FILE" \
+      || die "拼车纯净底座硬化失败；请检查 $LOG_FILE"
+  else
+    info "安全防护模式：只确保 SSH 端口 $SSH_PORT/tcp，保留现有其他 UFW 规则。"
+  fi
   if is_dry_run; then
     log "DRY-RUN: ufw --force enable && ufw status verbose"
   else
@@ -84,13 +93,22 @@ if [[ "$SURELAY_SECURITY_ONLY" == "true" ]]; then
     fi
   fi
   if is_alpine; then service_enable ufw; fi
-  cat <<EOF
+  if [[ "${SURELAY_CARPOOL_ONLY:-false}" == "true" ]]; then
+    cat <<EOF
+
+拼车纯净底座模式已应用：
+  SSH: tcp/$SSH_PORT（来源限制：${SSH_SOURCE_ALLOWLIST:-不限来源 Anywhere IPv4}）
+  纯净隔离：已停用 sing-box/订阅、关闭 5355 LLMNR 与 Nginx 默认 80 页、禁用 IPv6；保留已有 mmw-relay 规则与 qemu-guest-agent。
+EOF
+  else
+    cat <<EOF
 
 安全防护模式已应用：
   SSH: tcp/$SSH_PORT
 
 未安装或配置 sing-box、订阅服务和客户端节点；已有其他 UFW 规则保持不变。
 EOF
+  fi
   exit 0
 fi
 

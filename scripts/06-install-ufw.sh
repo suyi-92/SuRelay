@@ -33,8 +33,13 @@ if [[ -n "${SSH_SOURCE_ALLOWLIST:-}" ]]; then
   _ssh_sync_args=(--config-env "$RRB_CONFIG_FILE" --ssh-only)
   is_dry_run && _ssh_sync_args+=(--dry-run)
   [[ "${RRB_FORCE_SSH_ALLOWLIST:-false}" != "true" ]] || _ssh_sync_args+=(--force-ssh-allowlist)
-  python3 "$SCRIPT_DIR/carpool_hardening.py" "${_ssh_sync_args[@]}" >>"$LOG_FILE" \
-    || die "SSH 来源白名单规则同步失败；未启用 UFW。"
+  _ssh_sync_err_file="$(mktemp)"
+  if ! python3 "$SCRIPT_DIR/carpool_hardening.py" "${_ssh_sync_args[@]}" >>"$LOG_FILE" 2>"$_ssh_sync_err_file"; then
+    _ssh_sync_detail="$(awk '{sub(/^ERROR:[[:space:]]*/, ""); if (NF) out = (out ? out "；" : "") $0} END {print out}' "$_ssh_sync_err_file")"
+    rm -f -- "$_ssh_sync_err_file"
+    die "SSH 来源白名单规则同步失败${_ssh_sync_detail:+：$_ssh_sync_detail}"
+  fi
+  rm -f -- "$_ssh_sync_err_file"
   info "已按 SSH_SOURCE_ALLOWLIST 放行 SSH 端口 $SSH_PORT/tcp。启用 UFW 后必须另开窗口测试 SSH。"
 else
   run ufw allow "${SSH_PORT}/tcp" comment "surelay SSH current port"

@@ -84,8 +84,13 @@ if [[ "$SURELAY_SECURITY_ONLY" == "true" ]]; then
     _carpool_args=(--config-env "$RRB_CONFIG_FILE" --apply)
     is_dry_run && _carpool_args+=(--dry-run)
     [[ "${RRB_FORCE_SSH_ALLOWLIST:-false}" != "true" ]] || _carpool_args+=(--force-ssh-allowlist)
-    python3 "$SCRIPT_DIR/carpool_hardening.py" "${_carpool_args[@]}" >>"$LOG_FILE" \
-      || die "拼车纯净底座硬化失败；请检查 $LOG_FILE"
+    _carpool_err_file="$(mktemp)"
+    if ! python3 "$SCRIPT_DIR/carpool_hardening.py" "${_carpool_args[@]}" >>"$LOG_FILE" 2>"$_carpool_err_file"; then
+      _carpool_detail="$(awk '{sub(/^ERROR:[[:space:]]*/, ""); if (NF) out = (out ? out "；" : "") $0} END {print out}' "$_carpool_err_file")"
+      rm -f -- "$_carpool_err_file"
+      die "拼车纯净底座硬化失败${_carpool_detail:+：$_carpool_detail}"
+    fi
+    rm -f -- "$_carpool_err_file"
   else
     info "安全防护模式：只确保 SSH 端口 $SSH_PORT/tcp，保留现有其他 UFW 规则。"
   fi

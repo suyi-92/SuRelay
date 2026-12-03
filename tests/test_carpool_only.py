@@ -260,6 +260,99 @@ class CarpoolHardeningUnitTest(unittest.TestCase):
             )
             self.assertTrue(hardener.validate()["ok"])
 
+    def test_llmnr_dropin_repairs_restrictive_0700_resolved_conf_d_and_restarts(self):
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "etc/os-release").parent.mkdir(parents=True, exist_ok=True)
+            (root / "etc/os-release").write_text('ID=debian\nVERSION_ID="12"\n', encoding="utf-8")
+            dropin = root / CH.LLMNR_DROPIN_REL
+            dropin.parent.mkdir(parents=True, exist_ok=True)
+            # Simulate prior run under umask 077: file already written, but resolved.conf.d is 0700!
+            dropin.write_text(CH.LLMNR_DROPIN_CONTENT, encoding="utf-8")
+            (root / "etc/default").mkdir(parents=True, exist_ok=True)
+            (root / "etc/default/ufw").write_text("IPV6=no\n", encoding="utf-8")
+            (root / CH.IPV6_SYSCTL_REL).parent.mkdir(parents=True, exist_ok=True)
+            (root / CH.IPV6_SYSCTL_REL).write_text(CH.IPV6_SYSCTL_CONTENT, encoding="utf-8")
+
+            chmod_calls = []
+            real_chmod = os.chmod
+            real_stat = Path.stat
+            mode_overrides = {dropin.parent.resolve(): 0o040700}
+
+            def fake_chmod(target, mode, *args, **kwargs):
+                p = Path(target).resolve()
+                chmod_calls.append((p, mode))
+                if p in mode_overrides:
+                    mode_overrides[p] = 0o040000 | (mode & 0o777)
+                return real_chmod(target, mode, *args, **kwargs)
+
+            def fake_stat(path_obj: Path, *args, **kwargs):
+                st = real_stat(path_obj, *args, **kwargs)
+                resolved = path_obj.resolve()
+                if resolved in mode_overrides:
+                    vals = list(st)
+                    vals[0] = mode_overrides[resolved]
+                    return os.stat_result(vals)
+                return st
+
+            runner = FakeRunner(
+                active_services={"systemd-resolved", "qemu-guest-agent"},
+                ufw_rules=[{"to": "58679/tcp", "action": "ALLOW IN", "from": "203.0.113.24", "comment": "surelay SSH allowlist"}],
+                ss_lines=["tcp LISTEN 0 4096 0.0.0.0:58679 0.0.0.0:*"],
+            )
+            env = {
+                "SSH_PORT": "58679",
+                "SURELAY_CARPOOL_ONLY": "true",
+                "SURELAY_SECURITY_ONLY": "true",
+                "ENABLE_IPV6_LISTEN": "false",
+                "ENABLE_CUSTOM_DOMAIN": "false",
+                "ENABLE_SUBSCRIPTION_SERVER": "false",
+                "SSH_SOURCE_ALLOWLIST": "203.0.113.24/32",
+            }
+            hardener = CH.CarpoolHardener(
+                env,
+                root=root,
+                runner=runner,
+                ssh_connection="203.0.113.24 25900 10.0.0.8 58679",
+            )
+            with mock.patch("os.chmod", side_effect=fake_chmod), mock.patch.object(Path, "stat", autospec=True, side_effect=fake_stat):
+                with self.assertRaises(CH.CarpoolHardeningError) as ctx:
+                    hardener.validate()
+                self.assertIn("resolved.conf.d", str(ctx.exception))
+
+                summary = hardener.apply()
+                self.assertTrue(summary["llmnr_dropin_updated"])
+                self.assertIn((dropin.parent.resolve(), 0o755), chmod_calls)
+                self.assertIn(["systemctl", "restart", "systemd-resolved"], runner.calls)
+                self.assertTrue(hardener.validate()["ok"])
+
+    def test_atomic_write_enforces_0755_on_public_parent_under_umask_077_only(self):
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            public_target = root / "etc/systemd/resolved.conf.d/99-surelay-no-llmnr.conf"
+            private_target = root / "root/surelay-backups/meta-0.json"
+            chmod_calls = []
+            real_chmod = os.chmod
+
+            def spy_chmod(target, mode, *args, **kwargs):
+                chmod_calls.append((Path(target).resolve(), mode))
+                return real_chmod(target, mode, *args, **kwargs)
+
+            old_umask = os.umask(0o077)
+            try:
+                with mock.patch("os.chmod", side_effect=spy_chmod):
+                    CH.atomic_write(public_target, "test=1\n", 0o644)
+                    CH.atomic_write(private_target, "{}\n", 0o600)
+            finally:
+                os.umask(old_umask)
+
+            self.assertIn((public_target.parent.resolve(), 0o755), chmod_calls)
+            self.assertNotIn((private_target.parent.resolve(), 0o755), chmod_calls)
+
 
 if __name__ == "__main__":
     unittest.main()

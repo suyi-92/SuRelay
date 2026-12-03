@@ -67,10 +67,40 @@ def default_runner(args: Sequence[str], *, check: bool = True) -> subprocess.Com
     return proc
 
 
+def ensure_public_dir(path: Path, *, dry_run: bool = False) -> bool:
+    """Ensure a system config directory is world-readable/traversable (0755) even under umask 077."""
+    if path.is_symlink():
+        raise CarpoolHardeningError(f"拒绝修改符号链接目录权限：{path}")
+    if not path.exists():
+        if not dry_run:
+            missing: List[Path] = []
+            cur = path
+            while not cur.exists() and cur != cur.parent:
+                if cur.is_symlink():
+                    raise CarpoolHardeningError(f"拒绝在符号链接父目录创建配置：{cur}")
+                missing.append(cur)
+                cur = cur.parent
+            path.mkdir(parents=True, exist_ok=True, mode=0o755)
+            for item in reversed(missing):
+                os.chmod(item, 0o755)
+        return True
+    if not path.is_dir():
+        raise CarpoolHardeningError(f"目标父路径不是目录：{path}")
+    current_mode = path.stat().st_mode & 0o777
+    if (current_mode & 0o755) != 0o755:
+        if not dry_run:
+            os.chmod(path, 0o755)
+        return True
+    return False
+
+
 def atomic_write(path: Path, content: str, mode: int = 0o644) -> None:
     if path.is_symlink():
         raise CarpoolHardeningError(f"拒绝覆盖符号链接：{path}")
-    path.parent.mkdir(parents=True, exist_ok=True)
+    if (mode & 0o044) == 0o044:
+        ensure_public_dir(path.parent)
+    else:
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     fd, tmp_name = tempfile.mkstemp(prefix=".surelay-carpool-", dir=path.parent)
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as stream:
@@ -442,17 +472,24 @@ class CarpoolHardener:
         changed = False
         if not self.is_alpine() and self.host_path("etc/systemd").is_dir():
             dropin = self.host_path(LLMNR_DROPIN_REL)
-            changed = (not dropin.is_file()) or (dropin.read_text(encoding="utf-8", errors="replace") != LLMNR_DROPIN_CONTENT)
+            dir_changed = ensure_public_dir(dropin.parent, dry_run=self.dry_run)
+            file_changed = (not dropin.is_file()) or (
+                dropin.read_text(encoding="utf-8", errors="replace") != LLMNR_DROPIN_CONTENT
+            )
             if not self.dry_run:
-                if changed:
+                if file_changed:
                     atomic_write(dropin, LLMNR_DROPIN_CONTENT, 0o644)
+                elif dropin.is_file() and not dropin.is_symlink() and (dropin.stat().st_mode & 0o644) != 0o644:
+                    os.chmod(dropin, 0o644)
+                    file_changed = True
                 if self.service_active("systemd-resolved") or self._port_5355_listening():
                     self.runner(["systemctl", "restart", "systemd-resolved"], check=False)
+            changed = dir_changed or file_changed
         for svc in ("llmnrd", "wsdd", "wsdd2"):
             if self.service_disable_now(svc):
                 changed = True
         if not self.dry_run:
-            for _ in range(6):
+            for _ in range(12):
                 if not self._port_5355_listening():
                     break
                 time.sleep(0.25)
@@ -460,20 +497,28 @@ class CarpoolHardener:
 
     def disable_ipv6_system(self) -> Dict[str, Any]:
         sysctl_file = self.host_path(IPV6_SYSCTL_REL)
-        changed = (not sysctl_file.is_file()) or (
+        dir_changed = ensure_public_dir(sysctl_file.parent, dry_run=self.dry_run)
+        file_changed = (not sysctl_file.is_file()) or (
             sysctl_file.read_text(encoding="utf-8", errors="replace") != IPV6_SYSCTL_CONTENT
         )
         sysctl_applied = True
         if not self.dry_run:
-            if changed:
+            if file_changed:
                 atomic_write(sysctl_file, IPV6_SYSCTL_CONTENT, 0o644)
+            elif sysctl_file.is_file() and not sysctl_file.is_symlink() and (sysctl_file.stat().st_mode & 0o644) != 0o644:
+                os.chmod(sysctl_file, 0o644)
+                file_changed = True
             res = self.runner(
                 ["sysctl", "-q", "-w", "net.ipv6.conf.all.disable_ipv6=1", "net.ipv6.conf.default.disable_ipv6=1"],
                 check=False,
             )
             sysctl_applied = res.returncode == 0
         ufw_changed = self.ensure_ufw_ipv6_setting(False)
-        return {"sysctl_file_updated": changed, "sysctl_applied": sysctl_applied, "ufw_ipv6_disabled": ufw_changed}
+        return {
+            "sysctl_file_updated": dir_changed or file_changed,
+            "sysctl_applied": sysctl_applied,
+            "ufw_ipv6_disabled": ufw_changed,
+        }
 
     def apply(self, *, ssh_only: bool = False) -> Dict[str, Any]:
         carpool = (self.env.get("SURELAY_CARPOOL_ONLY", "false") == "true") and not ssh_only
@@ -556,6 +601,14 @@ class CarpoolHardener:
             sub_svc = self.env.get("SUBSCRIPTION_SERVICE", "surelay-subscription")
             if self.service_active(sub_svc):
                 failures.append(f"拼车纯净底座模式下订阅服务 {sub_svc} 仍在运行")
+
+            if not self.is_alpine() and self.host_path("etc/systemd").is_dir():
+                resolved_dir = self.host_path(LLMNR_DROPIN_REL).parent
+                if resolved_dir.is_dir() and (resolved_dir.stat().st_mode & 0o755) != 0o755:
+                    cur_perm = oct(resolved_dir.stat().st_mode & 0o777)
+                    failures.append(
+                        f"/{LLMNR_DROPIN_REL.parent.as_posix()} 目录权限不足（当前 {cur_perm}），systemd-resolved 无法读取 LLMNR 禁用配置"
+                    )
 
             ss_out = self.runner(["ss", "-H", "-lntup"], check=False).stdout
             for line in ss_out.splitlines():

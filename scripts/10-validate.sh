@@ -66,8 +66,13 @@ fi
 if [[ "${SURELAY_CARPOOL_ONLY:-false}" == "true" || -n "${SSH_SOURCE_ALLOWLIST:-}" ]]; then
   _validate_carpool_args=(--config-env "$RRB_CONFIG_FILE" --validate)
   is_dry_run && _validate_carpool_args+=(--dry-run)
-  python3 "$SCRIPT_DIR/carpool_hardening.py" "${_validate_carpool_args[@]}" >>"$LOG_FILE" \
-    || die "拼车纯净底座 / SSH 来源白名单校验未通过；详见日志。"
+  _carpool_err_file="$(mktemp)"
+  if ! python3 "$SCRIPT_DIR/carpool_hardening.py" "${_validate_carpool_args[@]}" >>"$LOG_FILE" 2>"$_carpool_err_file"; then
+    _carpool_detail="$(awk '{sub(/^ERROR:[[:space:]]*/, ""); if (NF) out = (out ? out "；" : "") $0} END {print out}' "$_carpool_err_file")"
+    rm -f -- "$_carpool_err_file"
+    die "拼车纯净底座 / SSH 来源白名单校验未通过${_carpool_detail:+：$_carpool_detail}"
+  fi
+  rm -f -- "$_carpool_err_file"
 fi
 
 if [[ "$SURELAY_SECURITY_ONLY" == "true" ]]; then

@@ -346,7 +346,16 @@ run_install_step() {
   printf '\n--- %s ---\n' "$label" >>"$INSTALL_LOG_FILE"
   run_logged "$@" || status=$?
   if (( status != 0 )); then
-    warn "阶段失败：$label（退出码 $status）；详细日志：$INSTALL_LOG_FILE"
+    local err_summary=""
+    if [[ -f "$INSTALL_LOG_FILE" && -r "$INSTALL_LOG_FILE" ]]; then
+      err_summary="$(tail -c "+$((log_offset + 1))" "$INSTALL_LOG_FILE" 2>/dev/null \
+        | awk '/ERROR:/ {sub(/^\[[^]]+\][[:space:]]*/, ""); msg = $0} END {print msg}')"
+    fi
+    if [[ -n "$err_summary" ]]; then
+      warn "阶段失败：$label（退出码 $status）— ${err_summary}；详细日志：$INSTALL_LOG_FILE"
+    else
+      warn "阶段失败：$label（退出码 $status）；详细日志：$INSTALL_LOG_FILE"
+    fi
     return "$status"
   fi
   if [[ "$RRB_VERBOSE" == "true" ]]; then

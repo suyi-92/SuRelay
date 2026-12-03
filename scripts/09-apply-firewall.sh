@@ -70,6 +70,15 @@ ensure_active_ssh_conntrack_liberal() {
 }
 
 if [[ "$SURELAY_SECURITY_ONLY" == "true" ]]; then
+  if is_dry_run; then
+    log "DRY-RUN: ufw --force enable"
+  else
+    # Enable UFW after 06-install-ufw.sh has already staged the SSH rule so that
+    # ufw status numbered inside carpool_hardening.py sees and cleans real active rules.
+    ensure_active_ssh_conntrack_liberal
+    ufw --force enable >>"$LOG_FILE" 2>&1
+    ensure_active_ssh_conntrack_liberal
+  fi
   if [[ "${SURELAY_CARPOOL_ONLY:-false}" == "true" ]]; then
     info "拼车纯净底座模式：执行三关一留硬化（停用 sing-box/订阅、关 5355 LLMNR 与默认 80 页、全局禁用 IPv6、保留已有 mmw-relay 与 qemu-guest-agent）。"
     _carpool_args=(--config-env "$RRB_CONFIG_FILE" --apply)
@@ -80,12 +89,7 @@ if [[ "$SURELAY_SECURITY_ONLY" == "true" ]]; then
   else
     info "安全防护模式：只确保 SSH 端口 $SSH_PORT/tcp，保留现有其他 UFW 规则。"
   fi
-  if is_dry_run; then
-    log "DRY-RUN: ufw --force enable && ufw status verbose"
-  else
-    ensure_active_ssh_conntrack_liberal
-    ufw --force enable >>"$LOG_FILE" 2>&1
-    ensure_active_ssh_conntrack_liberal
+  if ! is_dry_run; then
     if [[ "$RRB_VERBOSE" == "true" ]]; then
       ufw status verbose 2>&1 | tee -a "$LOG_FILE"
     else

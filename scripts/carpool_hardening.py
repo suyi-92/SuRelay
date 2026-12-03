@@ -346,17 +346,20 @@ class CarpoolHardener:
             if clean_proxy_rules and is_owned_proxy:
                 delete_nums.append(r["num"])
                 continue
+            if networks and r["to_port_proto"] == target_port_proto and r["action"].startswith("ALLOW"):
+                if r["is_anywhere"] or r["v6"] or (r["from_net"] not in allowed_set):
+                    delete_nums.append(r["num"])
+                continue
             if not is_owned_ssh:
                 continue
             if r["to_port_proto"] != target_port_proto:
                 delete_nums.append(r["num"])
                 continue
-            if networks:
-                if r["is_anywhere"] or r["v6"] or (r["from_net"] not in allowed_set):
-                    delete_nums.append(r["num"])
-            else:
-                if "surelay SSH allowlist" in comment and not r["is_anywhere"]:
-                    delete_nums.append(r["num"])
+            if carpool and r["v6"]:
+                delete_nums.append(r["num"])
+                continue
+            if not networks and "surelay SSH allowlist" in comment and not r["is_anywhere"]:
+                delete_nums.append(r["num"])
 
         for num in sorted(set(delete_nums), reverse=True):
             if not self.dry_run:
@@ -426,16 +429,33 @@ class CarpoolHardener:
                     nginx_restarted = True
         return {"removed_sites": removed_sites, "nginx_restarted": nginx_restarted, "backup_dir": backup_dir}
 
+    def _port_5355_listening(self) -> Optional[str]:
+        ss_out = self.runner(["ss", "-H", "-lntup"], check=False).stdout
+        for line in ss_out.splitlines():
+            cols = line.split()
+            local = cols[4] if len(cols) > 4 else (cols[3] if len(cols) > 3 else "")
+            if local.rsplit(":", 1)[-1] == "5355":
+                return local
+        return None
+
     def disable_llmnr_5355(self) -> bool:
-        if self.is_alpine() or not self.host_path("etc/systemd").is_dir():
-            return False
-        dropin = self.host_path(LLMNR_DROPIN_REL)
-        changed = (not dropin.is_file()) or (dropin.read_text(encoding="utf-8", errors="replace") != LLMNR_DROPIN_CONTENT)
+        changed = False
+        if not self.is_alpine() and self.host_path("etc/systemd").is_dir():
+            dropin = self.host_path(LLMNR_DROPIN_REL)
+            changed = (not dropin.is_file()) or (dropin.read_text(encoding="utf-8", errors="replace") != LLMNR_DROPIN_CONTENT)
+            if not self.dry_run:
+                if changed:
+                    atomic_write(dropin, LLMNR_DROPIN_CONTENT, 0o644)
+                if self.service_active("systemd-resolved") or self._port_5355_listening():
+                    self.runner(["systemctl", "restart", "systemd-resolved"], check=False)
+        for svc in ("llmnrd", "wsdd", "wsdd2"):
+            if self.service_disable_now(svc):
+                changed = True
         if not self.dry_run:
-            if changed:
-                atomic_write(dropin, LLMNR_DROPIN_CONTENT, 0o644)
-            if self.service_active("systemd-resolved"):
-                self.runner(["systemctl", "restart", "systemd-resolved"], check=False)
+            for _ in range(6):
+                if not self._port_5355_listening():
+                    break
+                time.sleep(0.25)
         return changed
 
     def disable_ipv6_system(self) -> Dict[str, Any]:
@@ -480,9 +500,9 @@ class CarpoolHardener:
         nginx_res = self.cleanup_default_nginx_80()
         llmnr_updated = self.disable_llmnr_5355()
         ipv6_res = self.disable_ipv6_system()
-        if not self.dry_run and ipv6_res["ufw_ipv6_disabled"]:
-            ufw_stat = self.runner(["ufw", "status"], check=False).stdout
-            if "Status: active" in ufw_stat:
+        if not self.dry_run:
+            ufw_stat = self.runner(["ufw", "status", "numbered"], check=False).stdout
+            if "Status: active" in ufw_stat and (ipv6_res["ufw_ipv6_disabled"] or "(v6)" in ufw_stat):
                 self.runner(["ufw", "reload"], check=False)
 
         qga_active = self.service_active("qemu-guest-agent")

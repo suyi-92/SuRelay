@@ -13,13 +13,17 @@ if [[ "$ENABLE_FAIL2BAN" != "true" ]]; then
 fi
 
 backup_path /etc/fail2ban || true
-pkg_install fail2ban
-backend=systemd
-logpath_line=""
 if is_alpine; then
+  pkg_install fail2ban
   prepare_ssh_log
   backend=polling
   logpath_line="logpath = $FAIL2BAN_SSH_LOG"
+else
+  # Debian 12+ minimal cloud templates omit rsyslog (/var/log/auth.log) and only
+  # list python3-systemd under Suggests; systemd backend crashes after startup without it.
+  pkg_install fail2ban python3-systemd
+  backend=systemd
+  logpath_line=""
 fi
 
 if is_dry_run; then
@@ -53,8 +57,15 @@ if ! is_dry_run; then
   fail2ban-client -t >>"$LOG_FILE" 2>&1
   service_enable fail2ban
   service_restart fail2ban
-  sleep 1
-  service_active fail2ban || die "fail2ban 未运行；完整日志见 $LOG_FILE"
+  f2b_ready=false
+  for ((f2b_try=0; f2b_try<10; f2b_try++)); do
+    if service_active fail2ban && fail2ban-client ping >>"$LOG_FILE" 2>&1; then
+      f2b_ready=true
+      break
+    fi
+    sleep 0.5
+  done
+  [[ "$f2b_ready" == "true" ]] || die "fail2ban 未运行或初始化失败；完整日志见 $LOG_FILE"
   info "fail2ban 服务已启动。"
   if [[ "$RRB_VERBOSE" == "true" ]]; then
     fail2ban-client status sshd 2>&1 | tee -a "$LOG_FILE" || true

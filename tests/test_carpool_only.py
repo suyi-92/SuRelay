@@ -221,6 +221,45 @@ class CarpoolHardeningUnitTest(unittest.TestCase):
         self.assertEqual(validated["SSH_SOURCE_ALLOWLIST"], "203.0.113.24/32")
         self.assertIn("拼车落地机纯净底座", wizard.summary())
 
+    def test_carpool_apply_removes_uncommented_ssh_anywhere_rule_and_reloads_stale_v6_rules(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "etc/os-release").parent.mkdir(parents=True, exist_ok=True)
+            (root / "etc/os-release").write_text('ID=debian\nVERSION_ID="12"\n', encoding="utf-8")
+            (root / "etc/systemd").mkdir(parents=True, exist_ok=True)
+            (root / "etc/default").mkdir(parents=True, exist_ok=True)
+            # Simulate 06-install-ufw.sh having already written IPV6=no before carpool_hardening.py runs
+            (root / "etc/default/ufw").write_text("IPV6=no\n", encoding="utf-8")
+            runner = FakeRunner(
+                active_services={"qemu-guest-agent"},
+                ufw_rules=[
+                    {"to": "22/tcp", "action": "ALLOW IN", "from": "Anywhere", "comment": ""},
+                    {"to": "22/tcp (v6)", "action": "ALLOW IN", "from": "Anywhere (v6)", "comment": ""},
+                ],
+                ss_lines=["tcp LISTEN 0 4096 0.0.0.0:22 0.0.0.0:*"],
+            )
+            env = {
+                "SSH_PORT": "22",
+                "SURELAY_CARPOOL_ONLY": "true",
+                "SURELAY_SECURITY_ONLY": "true",
+                "ENABLE_IPV6_LISTEN": "false",
+                "ENABLE_CUSTOM_DOMAIN": "false",
+                "ENABLE_SUBSCRIPTION_SERVER": "false",
+                "SSH_SOURCE_ALLOWLIST": "203.0.113.24/32",
+            }
+            hardener = CH.CarpoolHardener(
+                env,
+                root=root,
+                runner=runner,
+                ssh_connection="203.0.113.24 25900 10.0.0.8 22",
+            )
+            hardener.apply()
+            self.assertEqual(
+                {(r["to"], r["from"], r["comment"]) for r in runner.ufw_rules},
+                {("22/tcp", "203.0.113.24", "surelay SSH allowlist")},
+            )
+            self.assertTrue(hardener.validate()["ok"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -322,6 +322,35 @@ class InstallWizardTest(unittest.TestCase):
         normal.reuse_keys()
         self.assertTrue(normal.keys_confirmed)
 
+    def test_tui_add_keys_completes_on_single_enter_for_one_or_multiple_pasted_keys(self):
+        from tests.test_admin_pubkey_input import KEYS
+        import surelay_terminal as term
+
+        fake_win = term.Terminal(enabled=False)
+        # Single key without trailing newline (as filled by SuTerm single-line command) finishes on 1 Enter
+        wizard = self.draft()
+        wizard.values["ADMIN_PUBKEY"] = ""
+        wizard.keys_confirmed = False
+        with patch("surelay_install.current", return_value=fake_win), \
+                patch("surelay_install.ask", return_value=KEYS[0]) as mocked_ask:
+            wizard.add_keys()
+        self.assertEqual(mocked_ask.call_count, 1)
+        self.assertEqual(wizard.values["ADMIN_PUBKEY"], KEYS[0])
+        self.assertTrue(wizard.keys_confirmed)
+        self.assertEqual([label for label, _ in wizard.key_fields()][1], "继续追加管理员公钥")
+
+        # Append a multi-key paste queued in fake_win.pending (with trailing empty line) in 1 Enter
+        def ask_multiline(*args, **kwargs):
+            fake_win.pending = ("管理员 SSH 公钥", [KEYS[1], KEYS[2], ""])
+            return KEYS[0]
+
+        with patch("surelay_install.current", return_value=fake_win), \
+                patch("surelay_install.ask", side_effect=ask_multiline) as mocked_ask2:
+            wizard.add_keys(append=True)
+        self.assertEqual(mocked_ask2.call_count, 1)
+        self.assertEqual(wizard.values["ADMIN_PUBKEY"].splitlines(), KEYS[:3])
+        self.assertEqual(fake_win.pending, ("", []))
+
     def test_redeploy_preview_accepts_reentered_key_and_allows_old_port_correction(self):
         from tests.test_admin_pubkey_input import KEYS
         for port_conflict in (False, True):

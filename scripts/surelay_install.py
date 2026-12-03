@@ -298,21 +298,49 @@ class Wizard:
             raise Error("支持 aes-128-gcm、aes-256-gcm、chacha20-ietf-poly1305。")
         return value
 
-    def add_keys(self):
-        keys = []
-        while True:
-            value = ask("管理员 SSH 公钥", multiline=True,
-                        help=("重新部署需明确填写本次使用的公钥，可填写原公钥。" if self.redeploy else "") +
-                             "每行一把公钥，可粘贴多行；空行完成。取消后原草稿不变。",
-                        context=[("本次已接收", f"{len(keys)} 把")])
-            if not value:
-                break
-            for line in value.splitlines():
-                line = line.strip()
-                if not re.fullmatch(r"(?:ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp\d+|sk-ssh-ed25519@openssh.com|sk-ecdsa-sha2-nistp256@openssh.com)\s+[A-Za-z0-9+/]+={0,2}(?:\s+.*)?", line):
-                    raise Error("公钥格式不正确，请粘贴完整 SSH 公钥。")
-                if line not in keys:
-                    keys.append(line)
+    @staticmethod
+    def _validate_pubkey_line(line):
+        line = line.strip()
+        if not re.fullmatch(r"(?:ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp\d+|sk-ssh-ed25519@openssh.com|sk-ecdsa-sha2-nistp256@openssh.com)\s+[A-Za-z0-9+/]+={0,2}(?:\s+.*)?", line):
+            raise Error("公钥格式不正确，请粘贴完整 SSH 公钥。")
+        return line
+
+    def add_keys(self, *, append=False):
+        existing = [line.strip() for line in self.values.get("ADMIN_PUBKEY", "").splitlines() if line.strip()] if append else []
+        keys = list(existing)
+        window = current()
+        label = "管理员 SSH 公钥"
+        prefix = "重新部署需明确填写本次使用的公钥，可填写原公钥。" if self.redeploy else ""
+        if window:
+            try:
+                value = ask(label, multiline=True,
+                            help=prefix + "可粘贴单把或多行公钥，按 Enter 直接完成。取消后原草稿不变。",
+                            context=[("当前已填" if append else "本次已接收", f"{len(keys)} 把")])
+                batch = [value]
+                while window.pending[0] == label and window.pending[1]:
+                    batch.append(window.pending[1].pop(0))
+            finally:
+                window.pending = ("", [])
+            for raw in batch:
+                for line in raw.splitlines():
+                    if not line.strip():
+                        continue
+                    checked = self._validate_pubkey_line(line)
+                    if checked not in keys:
+                        keys.append(checked)
+        else:
+            while True:
+                value = ask(label, multiline=True,
+                            help=prefix + "每行一把公钥，可粘贴多行；空行完成。取消后原草稿不变。",
+                            context=[("本次已接收", f"{len(keys)} 把")])
+                if not value:
+                    break
+                for line in value.splitlines():
+                    if not line.strip():
+                        continue
+                    checked = self._validate_pubkey_line(line)
+                    if checked not in keys:
+                        keys.append(checked)
         if not keys:
             raise Error("至少填写一把公钥，或明确选择复用已有公钥。")
         self.values["ADMIN_PUBKEY"] = "\n".join(keys)
@@ -328,9 +356,15 @@ class Wizard:
     def key_fields(self):
         count = len(self.values.get("ADMIN_PUBKEY", "").splitlines())
         if self.redeploy:
-            return [(f"录入 / 替换管理员公钥（可填写原公钥）：已填 {count} 把", self.add_keys)]
-        return [(f"录入 / 替换公钥：已填 {count} 把", self.add_keys),
-                ("明确复用 root 已有 authorized_keys" + ("（已选择）" if self.keys_confirmed and not count else ""), self.reuse_keys)]
+            items = [(f"录入 / 替换管理员公钥（可填写原公钥）：已填 {count} 把", self.add_keys)]
+            if count:
+                items.append(("继续追加管理员公钥", lambda: self.add_keys(append=True)))
+            return items
+        items = [(f"录入 / 替换公钥：已填 {count} 把", self.add_keys)]
+        if count:
+            items.append(("继续追加管理员公钥", lambda: self.add_keys(append=True)))
+        items.append(("明确复用 root 已有 authorized_keys" + ("（已选择）" if self.keys_confirmed and not count else ""), self.reuse_keys))
+        return items
 
     def validate(self):
         self.sync_domain()

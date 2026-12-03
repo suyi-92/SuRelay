@@ -815,14 +815,34 @@ class Panel:
     def add_keys(self):
         _, lines, _ = self.s.keys()
         added = []
-        while True:
-            value = ask("SSH 公钥", multiline=True, help="粘贴 ssh-ed25519 或 ssh-rsa 等公钥，可一次粘贴多行。",
-                        empty_hint="空行回车结束录入。", context=[("已接收", f"{len(added)} 把新公钥")])
-            if not value:
-                break
-            print(self.s.validate_key(value))
-            if value not in lines and value not in added:
-                added.append(value)
+        window = current_terminal()
+        label = "SSH 公钥"
+        if window:
+            try:
+                value = ask(label, multiline=True, help="粘贴 ssh-ed25519 或 ssh-rsa 等公钥，支持单把或多行，按 Enter 直接完成。",
+                            context=[("当前已授权", f"{len(lines)} 把")])
+                batch = [value]
+                while window.pending[0] == label and window.pending[1]:
+                    batch.append(window.pending[1].pop(0))
+            finally:
+                window.pending = ("", [])
+            for raw in batch:
+                for line in raw.splitlines():
+                    line = line.strip()
+                    if not line:
+                        continue
+                    print(self.s.validate_key(line))
+                    if line not in lines and line not in added:
+                        added.append(line)
+        else:
+            while True:
+                value = ask(label, multiline=True, help="粘贴 ssh-ed25519 或 ssh-rsa 等公钥，可一次粘贴多行。",
+                            empty_hint="空行回车结束录入。", context=[("已接收", f"{len(added)} 把新公钥")])
+                if not value:
+                    break
+                print(self.s.validate_key(value))
+                if value not in lines and value not in added:
+                    added.append(value)
         if added:
             confirm(f"添加 {len(added)} 把公钥？")
             self.s.write_keys([*lines, *added])
